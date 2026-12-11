@@ -42,7 +42,8 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             rauc erofs-utils jq xz-utils curl
           echo "rauc: $(rauc --version)"
-          echo "erofs: $(mkfs.erofs --version | head -1)"
+          # mkfs.erofs 没有 --version，只能从包信息取
+          echo "erofs-utils: $(dpkg-query -W -f='${Version}' erofs-utils)"
 
       - name: 选择上游版本
         id: pick
