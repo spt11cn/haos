@@ -123,6 +123,7 @@ jobs:
         if: steps.dup.outputs.skip != '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pick.outputs.tag }}
           VER: ${{ steps.build.outputs.ver }}
           FILE: ${{ steps.build.outputs.file }}
         run: |
