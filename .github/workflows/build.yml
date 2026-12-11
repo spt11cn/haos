@@ -56,7 +56,12 @@ jobs:
             TAG="$IN"
             echo "手动指定: $TAG"
           else
+            # 必须带 token：runner 出口 IP 是共享的，匿名调用 api.github.com
+            # 只有 60 次/小时，随机撞 403（已实际踩到）。
             TAG=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
               'https://api.github.com/repos/home-assistant/operating-system/releases?per_page=40' \
               | jq -r '[.[] | select(any(.assets[]; (.name | test("^haos_generic-aarch64-.*[.]raucb$"))))] | .[0].tag_name')
             echo "自动选择: $TAG"
