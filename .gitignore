@@ -1,0 +1,16 @@
+# 签名私钥：本地保留，CI 里从 secret 还原。绝不入库。
+rauc/dev.key
+*.key
+!rauc/*.key.pub
+
+# 构建中间产物
+out/
+work/
+base.raucb
+*.raucb
+!data/*.raucb
+
+# 系统杂物
+.DS_Store
+Thumbs.db
+__pycache__/

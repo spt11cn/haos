@@ -1,0 +1,14 @@
+# 全部按 LF 存库，避免 Windows 端 checkout 后 shell 脚本变 CRLF
+* text=auto eol=lf
+
+# 明确确保脚本与 yaml 是 LF
+*.sh    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.raucm text eol=lf
+
+# 二进制：不要做任何行尾转换与 diff
+*.raucb binary
+*.xz    binary
+*.gz    binary
+*.img   binary

@@ -1,0 +1,179 @@
+#!/bin/bash
+# build.sh — 官方 raucb + overlay 增量 → 可 OTA 的 raucb
+#
+#   sudo bash build.sh <官方.raucb> <overlay数据包.tar.xz|tar.gz> <输出目录> <包版本>
+#
+# 环境变量：
+#   DEV_KEY     签名私钥（默认 <repo>/rauc/dev.key）
+#   DEV_CRT     签名证书（默认 <repo>/rauc/dev.crt）
+#   CA_CRT      验签根证书（默认 <repo>/rauc/ca.crt）
+#   SLOT_LIMIT  system.img 上限字节数（默认 268435456 = 256 MiB）
+#   KEEP_WORK   调试用，设为 1 保留临时目录
+#
+# 产物：<输出目录>/haos_<board>-<包版本>.raucb
+set -Eeuo pipefail
+
+SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$SELF/.." && pwd)
+
+BASE=${1:?用法: build.sh <官方.raucb> <overlay包> <输出目录> <包版本>}
+OVL=${2:?}
+OUT=${3:?}
+VER=${4:?}
+
+DEV_KEY=${DEV_KEY:-$REPO/rauc/dev.key}
+DEV_CRT=${DEV_CRT:-$REPO/rauc/dev.crt}
+CA_CRT=${CA_CRT:-$REPO/rauc/ca.crt}
+SLOT_LIMIT=${SLOT_LIMIT:-268435456}
+KEEP_WORK=${KEEP_WORK:-0}
+
+[ "$(id -u)" -eq 0 ] || { echo "必须 root 运行（要保属主与 setuid）" >&2; exit 1; }
+for f in "$BASE" "$OVL" "$DEV_KEY" "$DEV_CRT" "$CA_CRT"; do
+    [ -f "$f" ] || { echo "缺文件: $f" >&2; exit 1; }
+done
+
+log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
+die() { log "错误: $*"; exit 1; }
+
+WORK=$(mktemp -d /tmp/wgbuild.XXXXXX)
+cleanup() { [ "$KEEP_WORK" = 1 ] && { log "保留工作目录 $WORK"; return; }; rm -rf "$WORK"; }
+trap cleanup EXIT
+
+# ── 1. 解官方 bundle ──
+# raucb 本体就是 squashfs。不用 rauc extract：1.13 版强制要求 keyring（官方 CA 我们手上没有），
+# --trust-environment 也绕不过。上游包来自官方 GitHub Release，信任边界在下载环节。
+log "解 bundle: $(basename "$BASE")"
+mkdir -p "$WORK/ext"
+unsquashfs -q -f -d "$WORK/ext" "$BASE" >/dev/null 2>&1 || true
+[ -f "$WORK/ext/manifest.raucm" ] || die "unsquashfs 解 bundle 失败"
+sed -n '1,6p' "$WORK/ext/manifest.raucm" | sed 's/^/    /'
+
+# 镜像文件名从 manifest 读：官方叫 rootfs.img，我们自己打的叫 system.img
+getimg() {
+    awk -v want="[image.$1]" '
+        $0 == want { f = 1; next }
+        /^\[/      { f = 0 }
+        f && /^filename=/ { sub(/^filename=/, ""); print; exit }
+    ' "$WORK/ext/manifest.raucm"
+}
+ROOTFS_IMG=$(getimg rootfs)
+KERNEL_IMG=$(getimg kernel)
+[ -n "$ROOTFS_IMG" ] || die "manifest 里找不到 [image.rootfs] filename"
+[ -n "$KERNEL_IMG" ] || die "manifest 里找不到 [image.kernel] filename（不切槽，不能用）"
+[ -f "$WORK/ext/$ROOTFS_IMG" ] || die "bundle 里没有 $ROOTFS_IMG"
+log "镜像: rootfs=$ROOTFS_IMG kernel=$KERNEL_IMG"
+
+# ── 2. 解 erofs ──
+log "fsck.erofs 提取 rootfs"
+mkdir -p "$WORK/rootfs"
+fsck.erofs --extract="$WORK/rootfs" "$WORK/ext/$ROOTFS_IMG" 2>/dev/null \
+    || die "fsck.erofs 失败（rootfs 不是 erofs？）"
+N_ENT=$(find "$WORK/rootfs" | wc -l)
+log "rootfs: $N_ENT 个条目，$(du -sh "$WORK/rootfs" | cut -f1)"
+[ -f "$WORK/rootfs/etc/rauc/system.conf" ] || die "解出来的不像 rootfs"
+
+# ── 3. 备份官方 keyring（换基线时不能把官方新证书覆盖掉）──
+cp "$WORK/rootfs/etc/rauc/keyring.pem" "$WORK/keyring.official.pem"
+
+# ── 4. 套 overlay ──
+log "解开 overlay 增量"
+mkdir -p "$WORK/ov"
+tar -xf "$OVL" -C "$WORK/ov"
+[ -f "$WORK/ov/overlay.manifest" ] || die "overlay 包里没有 overlay.manifest"
+
+log "应用 overlay"
+OV_DIR="$WORK/ov" "$SELF/apply-overlay.sh" "$WORK/rootfs" | sed 's/^/    /'
+
+log "校验 overlay"
+OV_DIR="$WORK/ov" "$SELF/verify.sh" "$WORK/rootfs" --strict-modefix | sed 's/^/    /'
+
+# ── 5. keyring：官方为底 + 我们的 CA ──
+# overlay 版 keyring 一定已含 SPT CA（PEM 是 base64，不能靠 grep 中间文本判断）。
+# 只有官方比 overlay 更新（说明上游加了新证书）时，才以官方为底重建并补入我们的 CA。
+N_OFF=$(grep -c 'BEGIN CERTIFICATE' "$WORK/keyring.official.pem" || true)
+N_OVL=$(grep -c 'BEGIN CERTIFICATE' "$WORK/rootfs/etc/rauc/keyring.pem" || true)
+log "keyring: 官方 $N_OFF 张 / overlay 版 $N_OVL 张"
+if [ "$N_OVL" -lt "$N_OFF" ]; then
+    log "→ 官方 keyring 更新，以官方为底重建"
+    cp "$WORK/keyring.official.pem" "$WORK/rootfs/etc/rauc/keyring.pem"
+    if openssl crl2pkcs7 -nocrl -certfile "$CA_CRT" >/dev/null 2>&1; then
+        log "→ 补入 SPT 自签 CA"
+        cat "$CA_CRT" >> "$WORK/rootfs/etc/rauc/keyring.pem"
+    fi
+else
+    log "→ overlay 版已含自签 CA，保留"
+fi
+N_FIN=$(grep -c 'BEGIN CERTIFICATE' "$WORK/rootfs/etc/rauc/keyring.pem" || true)
+log "keyring 最终 $N_FIN 张"
+[ "$N_FIN" -ge 1 ] || die "keyring 为空"
+
+# ── 6. 版本标记（设备据此判断是否需要升级）──
+printf '%s\n' "$VER" > "$WORK/rootfs/etc/wg-version"
+chmod 644 "$WORK/rootfs/etc/wg-version"
+
+# ── 7. 打 erofs ──
+log "mkfs.erofs -zlz4hc,8"
+mkdir -p "$WORK/stage"
+mkfs.erofs -zlz4hc,8 "$WORK/stage/system.img" "$WORK/rootfs" >/dev/null 2>&1 \
+    || die "mkfs.erofs 失败"
+SIZE=$(stat -c %s "$WORK/stage/system.img")
+log "system.img = $SIZE 字节 ($((SIZE / 1048576)) MiB)"
+if [ "$SIZE" -gt "$SLOT_LIMIT" ]; then
+    die "超过槽上限 $((SLOT_LIMIT / 1048576)) MiB，装不进去"
+fi
+[ $((SLOT_LIMIT - SIZE)) -lt 5242880 ] && log "警告: 距上限只剩 $(((SLOT_LIMIT - SIZE) / 1048576)) MiB"
+
+cp "$WORK/ext/$KERNEL_IMG" "$WORK/stage/kernel.img"
+
+# ── 8. manifest ──
+COMPAT=$(grep -m1 '^compatible=' "$WORK/rootfs/etc/rauc/system.conf" | cut -d= -f2-)
+BOARD=${COMPAT#haos-}
+[ -n "$COMPAT" ] || die "读不到 compatible"
+log "compatible=$COMPAT  board=$BOARD"
+
+cat > "$WORK/stage/manifest.raucm" <<EOF
+[update]
+compatible=$COMPAT
+version=$VER
+description=SPT self-built HAOS $VER ($BOARD)
+
+[bundle]
+format=plain
+
+[image.kernel]
+filename=kernel.img
+
+[image.rootfs]
+filename=system.img
+EOF
+
+# ── 9. 签名 ──
+log "rauc bundle 签名"
+BUNDLE_NAME="haos_${BOARD}-${VER}.raucb"
+mkdir -p "$OUT"
+rm -f "$OUT/$BUNDLE_NAME"
+rauc bundle --cert="$DEV_CRT" --key="$DEV_KEY" "$WORK/stage" "$OUT/$BUNDLE_NAME" \
+    || die "rauc bundle 失败"
+rm -rf "$WORK/stage/.rauc-workdir"
+
+# ── 10. 验签 ──
+# rauc info 在容器/受限环境里会因 bundle access check 失败（"unable to find mounted device"），
+# info 也没有 --trust-environment。extract 有这个开关，且同样会做签名校验，
+# 所以用 extract 到临时目录来验 —— 输出目录必须不存在。
+log "验签（rauc extract --trust-environment）"
+VERIFY_OUT="$WORK/verify-out"
+INFO=$(rauc extract --trust-environment --keyring="$CA_CRT" \
+        "$OUT/$BUNDLE_NAME" "$VERIFY_OUT" 2>&1) || true
+rm -rf "$VERIFY_OUT"
+if ! echo "$INFO" | grep -q 'Verified detached signature'; then
+    echo "$INFO" | tail -10 >&2
+    die "签名校验未通过"
+fi
+echo "$INFO" | grep 'Verified detached signature' | sed 's/^/    /'
+
+INFO2=$(rauc info --no-verify "$OUT/$BUNDLE_NAME" 2>&1) || true
+echo "$INFO2" | grep -E "Compatible|Version|Bundle Format" | sed 's/^/    /'
+
+BSIZE=$(stat -c %s "$OUT/$BUNDLE_NAME")
+log "完成: $OUT/$BUNDLE_NAME ($((BSIZE / 1048576)) MiB)"
+printf '%s\n' "$BUNDLE_NAME"

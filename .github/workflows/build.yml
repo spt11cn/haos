@@ -1,0 +1,159 @@
+name: build-ota
+
+# 每 90 天推一次空提交可以重置公开仓的 cron 停用计时（GitHub 对 60 天无活动的公开仓停用 schedule）
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '该上游版本已构建过也重打'
+        type: boolean
+        default: false
+      upstream:
+        description: '指定上游 tag（留空 = 自动选最新含 generic-aarch64 raucb 的）'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ota
+  cancel-in-progress: false
+
+env:
+  BOARD: generic-aarch64
+  SLOT_LIMIT: '268435456'
+  OVERLAY_PKG: data/overlay-18.5.tar.xz
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+
+      - name: 安装工具
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            rauc erofs-utils jq xz-utils curl
+          echo "rauc: $(rauc --version)"
+          echo "erofs: $(mkfs.erofs --version | head -1)"
+
+      - name: 选择上游版本
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          IN='${{ inputs.upstream }}'
+          if [ -n "$IN" ]; then
+            TAG="$IN"
+            echo "手动指定: $TAG"
+          else
+            TAG=$(curl -fsSL \
+              'https://api.github.com/repos/home-assistant/operating-system/releases?per_page=40' \
+              | jq -r '[.[] | select(any(.assets[]; (.name | test("^haos_generic-aarch64-.*[.]raucb$"))))] | .[0].tag_name')
+            echo "自动选择: $TAG"
+          fi
+          [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "::error::找不到含 generic-aarch64 raucb 的上游 release"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "asset=haos_generic-aarch64-${TAG}.raucb" >> "$GITHUB_OUTPUT"
+
+      - name: 是否已构建过
+        id: dup
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+          TAG: ${{ steps.pick.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release list --limit 200 --json tagName --jq '.[].tagName' > /tmp/tags.txt || true
+          EXIST=$(awk -v p="${TAG}-wg." 'index($0,p)==1' /tmp/tags.txt | wc -l)
+          echo "已有 ${EXIST} 个 ${TAG}-wg.* 的发布"
+          if [ "$EXIST" -gt 0 ] && [ "${FORCE:-false}" != "true" ]; then
+            echo "::notice::上游 $TAG 已构建过，跳过"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 下载上游包
+        if: steps.dup.outputs.skip != '1'
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+          ASSET: ${{ steps.pick.outputs.asset }}
+        run: |
+          set -euo pipefail
+          URL="https://github.com/home-assistant/operating-system/releases/download/${TAG}/${ASSET}"
+          echo "下载 $URL"
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors \
+            --connect-timeout 30 -o base.raucb "$URL"
+          ls -l base.raucb
+
+      - name: 还原签名私钥
+        if: steps.dup.outputs.skip != '1'
+        run: |
+          set -euo pipefail
+          [ -n "${{ secrets.RAUC_DEV_KEY_B64 }}" ] || { echo "::error::缺 secret RAUC_DEV_KEY_B64"; exit 1; }
+          echo "${{ secrets.RAUC_DEV_KEY_B64 }}" | base64 -d > rauc/dev.key
+          chmod 600 rauc/dev.key
+          openssl x509 -in rauc/dev.crt -noout -subject
+          openssl x509 -in rauc/ca.crt -noout -subject
+
+      - name: 构建
+        if: steps.dup.outputs.skip != '1'
+        id: build
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VER="${TAG}-wg.${{ github.run_number }}"
+          echo "包版本: $VER"
+          sudo -E bash scripts/build.sh base.raucb "$OVERLAY_PKG" out "$VER" | tee /tmp/build.log
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "file=haos_${BOARD}-${VER}.raucb" >> "$GITHUB_OUTPUT"
+
+      - name: 发布
+        if: steps.dup.outputs.skip != '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.build.outputs.ver }}
+          FILE: ${{ steps.build.outputs.file }}
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" out
+          cd out
+          sha256sum "$FILE" > "$FILE.sha256"
+          # latest.txt：设备只读这一个文件就知道该下哪个
+          printf '%s\n%s\n' "$VER" "$FILE" > latest.txt
+          SIZE=$(stat -c %s "$FILE")
+          ROOTFS=$(awk -F'= ' '/system.img =/{print $2}' /tmp/build.log | tail -1 | awk '{print $1}')
+          gh release create "$VER" "$FILE" "$FILE.sha256" latest.txt \
+            --title "HAOS ${BOARD} ${VER}" \
+            --notes "上游 \`${TAG}\` + overlay 增量
+
+          - bundle: \`${FILE}\` ($((SIZE / 1048576)) MiB)
+          - system.img: ${ROOTFS} 字节
+          - 设备升级：\`curl -fL https://github.com/${{ github.repository }}/releases/latest/download/${FILE}\`"
+
+      - name: 摘要
+        if: steps.dup.outputs.skip != '1'
+        run: |
+          {
+            echo "### 构建完成"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 上游 | \`${{ steps.pick.outputs.tag }}\` |"
+            echo "| 包版本 | \`${{ steps.build.outputs.ver }}\` |"
+            echo "| 产物 | \`${{ steps.build.outputs.file }}\` |"
+            echo ""
+            echo '```'
+            grep -E 'system.img|compatible|完成|keyring' /tmp/build.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
