@@ -6,11 +6,11 @@
 ## 它做什么
 
 ```
-官方 raucb ──rauc extract──> system.img + kernel.img
+官方 raucb ──unsquashfs──> rootfs.img + kernel.img
                                  │
                         fsck.erofs 解出 rootfs
                                  │
-                   套 overlay（130 文件 + 28 目录 + 28 软链）
+                   套 overlay（130 文件 + 28 目录 + 28 软链 + 6 个 setuid 修正）
                                  │
                     verify：193 条逐项比对（权限/属主/sha256/软链）
                                  │
@@ -18,10 +18,13 @@
                                  │
                     mkfs.erofs -zlz4hc,8 → 槽位守卫 256 MiB
                                  │
-                    rauc bundle 签名 → rauc info 验签
+                    rauc bundle 签名 → rauc extract 验签
                                  │
                           Release（raucb + sha256 + latest.txt）
 ```
+
+> 不用 `rauc extract` 解上游包：rauc 1.11+ 强制要 keyring，而官方 CA 我们手上没有。
+> raucb 本体就是 squashfs，`unsquashfs` 更直接。验签那步才用 rauc（配我们自己的 CA）。
 
 任何一步失败就中止，不会发出半成品。
 
@@ -89,11 +92,30 @@ grub-editenv /boot/grubenv set ORDER='A B'
 reboot
 ```
 
+## 当前状态
+
+链路已于 2026-12-11 跑通（run `48811069330`，1 分 07 秒）：
+
+| 项 | 值 |
+|---|---|
+| 首个发布 | `18.5.rc1-wg.3` |
+| 上游 | `18.5.rc1`（自动选中） |
+| 解出 rootfs | 8612 条目 / 563 MB |
+| overlay 校验 | **PASS**（193/193） |
+| keyring | 官方 4 张 → 最终 6 张 |
+| system.img | 263,753,728 B（251 MiB，余量 4 MiB） |
+| raucb | 210,077,274 B（200 MiB） |
+| 验签 | `Verified detached signature by 'O = SPT Self, CN = SPT HAOS Development'` |
+
+产物与设备在跑的 final21 **内容一致**（同样 8612 条目、同样 193 条增量、同样 251 MiB 量级），
+但字节数差 57,344 B —— CI 用 erofs-utils 1.7.1，NAS 上是 1.8.x，压缩器版本不同所致，
+不影响可安装性（内容一致性由 `verify.sh` 保证，不靠哈希）。
+
 ## 首次部署要做的事
 
-1. 把 `rauc/dev.key` 的内容做 base64，存进 Settings → Secrets → `RAUC_DEV_KEY_B64`
-2. `data/overlay-18.5.tar.xz` 必须存在（缺了 workflow 第一步就会报错退出）
-3. 手动触发一次 `workflow_dispatch` 验证
+1. 把 `rauc/dev.key` 的内容做 base64，存进 Settings → Secrets → `RAUC_DEV_KEY_B64` ✅ 已完成
+2. `data/overlay-18.5.tar.xz` 必须存在（缺了 workflow 第一步就会报错退出）✅ 已完成
+3. 手动触发一次 `workflow_dispatch` 验证 ✅ 已完成
 4. 公开仓 60 天无活动会被停用 schedule，记得定期有提交
 
 ## 换基线 / 改增量
@@ -111,9 +133,25 @@ tar -cJf overlay-18.5.tar.xz \
 
 ## 已知边界
 
+- **槽位余量只剩 4 MiB**。256 MiB 上限，当前 251 MiB。overlay 再加东西很容易撞墙，
+  撞了构建会直接失败（故意的，装不进去的包不该发出去）。真要扩容得改分区表，风险大。
 - **overlay 是按 18.5 做的**。换到 18.6 时，若官方删改了软链指向的文件，
   `verify.sh` 会报缺失并让构建失败 —— 这是有意的，需要人看一眼再决定。
 - **自研二进制没有重新编译**。它们动态链接 aarch64 glibc，向上兼容没问题；
   但若上游换了 glibc 主版本，需要重编（waxgourd-assistant、wacd、webhookd、
   websocketd、ha-port-follow、doh-client、container-hooks-runtime）。
 - **A 槽仍是 18.5 时代的 final20**，keyring 里没有自签 CA，滚回 A 之后就装不了新包。
+  用本仓库的包刷一次 A 槽即可解除（装到 A、重启从 A 起、Supervisor mark-good）。
+
+## 踩过的坑（都已在代码里修掉，别改回去）
+
+| 坑 | 症状 | 处置 |
+|---|---|---|
+| Windows 端 Git 转 CRLF | CI 里 `bash\r: bad interpreter` | `.gitattributes` 全量 `eol=lf` |
+| 脚本丢执行位 | `build.sh` 直接调用 `apply-overlay.sh` 时 Permission denied | `git update-index --chmod=+x` |
+| 匿名调 api.github.com | 共享 runner IP 撞 60 次/小时限流 → `curl: (22) 403` | 带 `Authorization: Bearer $GH_TOKEN` |
+| 发布步骤引用未声明的 `TAG` | `set -u` 报 `TAG: unbound variable` | 补进该 step 的 `env` |
+| `rauc info` 在受限环境验签失败 | `unable to find mounted device for bundle` | 改 `rauc extract --trust-environment --keyring=ca.crt` |
+| `mkfs.erofs --version` | `unrecognized option` | 用 `dpkg-query -W -f='${Version}' erofs-utils` |
+| overlay 目录带 default ACL | `0700` 被抬成 `0755` | 解包后按 manifest 精确 `chmod` 归位 |
+
