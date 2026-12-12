@@ -174,6 +174,8 @@ SEED_WANTS="$WORK/rootfs/etc/systemd/system/multi-user.target.wants"
 mkdir -p "$SEED_WANTS"
 ln -sfn /usr/lib/systemd/system/haos-panel-seed.service \
         "$SEED_WANTS/haos-panel-seed.service"
+# symlink 是绝对路径（/usr/lib/systemd/system/...），在 $WORK/rootfs 里看是断链，
+# 所以这里必须用 -e OR -L 判断 —— 设备上真根挂起来后目标才存在。
 for f in usr/share/haos-panel/configuration.yaml \
          usr/share/haos-panel/www/supervisor-entry.js \
          usr/share/haos-panel/custom_components/sup_app_patch/__init__.py \
@@ -181,8 +183,13 @@ for f in usr/share/haos-panel/configuration.yaml \
          usr/libexec/haos-panel-seed.sh \
          usr/lib/systemd/system/haos-panel-seed.service \
          etc/systemd/system/multi-user.target.wants/haos-panel-seed.service; do
-    [ -e "$WORK/rootfs/$f" ] || die "面板固化缺 $f"
+    if [ ! -e "$WORK/rootfs/$f" ] && [ ! -L "$WORK/rootfs/$f" ]; then
+        die "面板固化缺 $f"
+    fi
 done
+[ -L "$SEED_WANTS/haos-panel-seed.service" ] || die "seed unit 没进 multi-user.target.wants"
+[ "$(readlink "$SEED_WANTS/haos-panel-seed.service")" = "/usr/lib/systemd/system/haos-panel-seed.service" ] \
+    || die "seed unit 软链指向不对"
 [ -x "$WORK/rootfs/usr/libexec/haos-panel-seed.sh" ] || die "haos-panel-seed.sh 不可执行"
 log "面板固化: $(find "$WORK/rootfs/usr/share/haos-panel" -type f | wc -l) 个素材文件 + seed unit（已断言齐备）"
 
