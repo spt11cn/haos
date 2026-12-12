@@ -90,9 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           # 版本号就是 Release tag，同名 release 已存在就跳过
-          code=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${VER}" -H 'X-GitHub-Api-Version: 2022-11-28' \
-                   --silent -i 2>/dev/null | head -1 | awk '{print $2}')
-          if [ "$code" = "200" ] && [ "${FORCE:-false}" != "true" ]; then
+          if gh release view "$VER" >/dev/null 2>&1 && [ "${FORCE:-false}" != "true" ]; then
             echo "::notice::版本 $VER 已发布过，跳过（要重打请勾 force）"
             echo "skip=1" >> "$GITHUB_OUTPUT"
           else
