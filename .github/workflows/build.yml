@@ -35,6 +35,17 @@ jobs:
       - name: 检出
         uses: actions/checkout@v4
 
+      - name: 决定包版本
+        id: ver
+        run: |
+          set -euo pipefail
+          VER=$(tr -d '[:space:]' < os-version.txt)
+          # 必须是纯数字点分：Supervisor 用 AwesomeVersion 比较版本才能显示升级卡片
+          echo "$VER" | grep -qE '^[0-9]+(\.[0-9]+)+$' \
+            || { echo "::error::os-version.txt 必须是 18.6 这种形式，实际 '$VER'"; exit 1; }
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "包版本: $VER"
+
       - name: 安装工具
         run: |
           set -euo pipefail
@@ -75,14 +86,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORCE: ${{ inputs.force }}
-          TAG: ${{ steps.pick.outputs.tag }}
+          VER: ${{ steps.ver.outputs.ver }}
         run: |
           set -euo pipefail
-          gh release list --limit 200 --json tagName --jq '.[].tagName' > /tmp/tags.txt || true
-          EXIST=$(awk -v p="${TAG}-wg." 'index($0,p)==1' /tmp/tags.txt | wc -l)
-          echo "已有 ${EXIST} 个 ${TAG}-wg.* 的发布"
-          if [ "$EXIST" -gt 0 ] && [ "${FORCE:-false}" != "true" ]; then
-            echo "::notice::上游 $TAG 已构建过，跳过"
+          # 版本号就是 Release tag，同名 release 已存在就跳过
+          code=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${VER}" -H 'X-GitHub-Api-Version: 2022-11-28' \
+                   --silent -i 2>/dev/null | head -1 | awk '{print $2}')
+          if [ "$code" = "200" ] && [ "${FORCE:-false}" != "true" ]; then
+            echo "::notice::版本 $VER 已发布过，跳过（要重打请勾 force）"
             echo "skip=1" >> "$GITHUB_OUTPUT"
           else
             echo "skip=0" >> "$GITHUB_OUTPUT"
@@ -116,10 +127,10 @@ jobs:
         id: build
         env:
           TAG: ${{ steps.pick.outputs.tag }}
+          VER: ${{ steps.ver.outputs.ver }}
         run: |
           set -euo pipefail
-          VER="${TAG}-wg.${{ github.run_number }}"
-          echo "包版本: $VER"
+          echo "包版本: $VER（上游 $TAG）"
           sudo -E bash scripts/build.sh base.raucb "$OVERLAY_PKG" out "$VER" | tee /tmp/build.log
           echo "ver=$VER" >> "$GITHUB_OUTPUT"
           echo "file=haos_${BOARD}-${VER}.raucb" >> "$GITHUB_OUTPUT"

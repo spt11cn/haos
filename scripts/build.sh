@@ -21,6 +21,11 @@ OVL=${2:?}
 OUT=${3:?}
 VER=${4:?}
 
+# 版本号必须是纯数字点分（如 18.6）。Supervisor 用 AwesomeVersion 比较
+# 「当前 < 最新」，带 -wg.N 这类后缀会有解析风险，所以这里硬性拦下。
+printf '%s' "$VER" | grep -qE '^[0-9]+(\.[0-9]+)+$' \
+    || { echo "包版本必须形如 18.6，当前是 '$VER'" >&2; exit 1; }
+
 DEV_KEY=${DEV_KEY:-$REPO/rauc/dev.key}
 DEV_CRT=${DEV_CRT:-$REPO/rauc/dev.crt}
 CA_CRT=${CA_CRT:-$REPO/rauc/ca.crt}
@@ -106,6 +111,32 @@ fi
 N_FIN=$(grep -c 'BEGIN CERTIFICATE' "$WORK/rootfs/etc/rauc/keyring.pem" || true)
 log "keyring 最终 $N_FIN 张"
 [ "$N_FIN" -ge 1 ] || die "keyring 为空"
+
+# ── 5b. 接管 Supervisor 与版本号 ──
+# Supervisor 读版本源的 URL 写死在它自己镜像的 const.py 里，所以 HA 的
+# 原生升级卡片只认「我们派生过的那个镜像」。这里让 OS 每次启动都拉自建镜像。
+SUP_REGISTRY=${SUP_REGISTRY:-ghcr.io/spt11cn}
+LAUNCHER="$WORK/rootfs/usr/sbin/haos-supervisor"
+[ -f "$LAUNCHER" ] || die "找不到 $LAUNCHER"
+if grep -q "SUPERVISOR_IMAGE=\"ghcr.io/home-assistant/" "$LAUNCHER"; then
+    sed -i "s|^SUPERVISOR_IMAGE=\"ghcr.io/home-assistant/\${SUPERVISOR_ARCH}-hassio-supervisor\"$|SUPERVISOR_IMAGE=\"${SUP_REGISTRY}/\${SUPERVISOR_ARCH}-hassio-supervisor\"|" "$LAUNCHER"
+    log "Supervisor 镜像 → ${SUP_REGISTRY}/\${SUPERVISOR_ARCH}-hassio-supervisor"
+else
+    grep -q "SUPERVISOR_IMAGE=\"${SUP_REGISTRY}/" "$LAUNCHER" \
+        || die "launcher 里的 SUPERVISOR_IMAGE 格式不认识，拒绝继续"
+    log "Supervisor 镜像已是自建源"
+fi
+grep -m1 '^SUPERVISOR_IMAGE=' "$LAUNCHER" | sed 's/^/    /'
+
+# 版本号对齐：os-release 与 manifest 用同一个数字版本，Supervisor 才能
+# 正确算出「当前 < 最新」并显示原生升级卡片。
+OSREL="$WORK/rootfs/etc/os-release"
+CUR=$(sed -n 's/^VERSION="\([^"]*\)"$/\1/p' "$OSREL" | head -1)
+OSNAME=$(printf '%s' "$CUR" | sed -n 's/^[^ ]* (\(.*\))$/\1/p')
+[ -n "$OSNAME" ] || OSNAME="Generic aarch64"
+sed -i -E "s|^VERSION=.*|VERSION=\"${VER} (${OSNAME})\"|; s|^VERSION_ID=.*|VERSION_ID=${VER}|" "$OSREL"
+log "os-release → $VER ($OSNAME)"
+grep -E '^(VERSION|VERSION_ID)=' "$OSREL" | sed 's/^/    /'
 
 # ── 6. 版本标记（设备据此判断是否需要升级）──
 printf '%s\n' "$VER" > "$WORK/rootfs/etc/wg-version"

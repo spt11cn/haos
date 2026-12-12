@@ -54,17 +54,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: 准备 buildx（多平台构建需要 container driver）
+        uses: docker/setup-buildx-action@v3
+
       - name: 派生镜像（改常量）
         env:
           VER: ${{ steps.v.outputs.version }}
         run: |
           set -euo pipefail
           SRC="ghcr.io/home-assistant/aarch64-hassio-supervisor:${VER}"
-          echo "=== 拉上游 $SRC ==="
-          docker pull "$SRC"
+          PLATFORM=linux/arm64
+
+          echo "=== 拉上游 $SRC（x86 runner 必须显式指定平台）==="
+          docker pull --platform "$PLATFORM" "$SRC"
 
           echo "=== create + 取出 const.py ==="
-          CID=$(docker create --entrypoint /bin/true "$SRC")
+          CID=$(docker create --platform "$PLATFORM" --entrypoint /bin/true "$SRC")
           docker cp "$CID:/usr/src/supervisor/supervisor/const.py" /tmp/const.py
           echo "--- 改前 ---"
           grep -n 'URL_HASSIO_VERSION' /tmp/const.py
@@ -75,23 +80,31 @@ jobs:
           grep -n 'URL_HASSIO_VERSION' /tmp/const.py
           grep -qF "$META_URL" /tmp/const.py || { echo "补丁没生效" >&2; exit 1; }
 
-          echo "=== 写回并提交成镜像 ==="
-          docker cp /tmp/const.py "$CID:/usr/src/supervisor/supervisor/const.py"
-          docker commit "$CID" "${IMAGE}:${VER}"
-          docker tag "${IMAGE}:${VER}" "${IMAGE}:latest"
+          echo "=== buildx 只做 COPY（不执行镜像内的命令，无需 qemu）==="
           docker rm "$CID" >/dev/null
+          mkdir -p /tmp/ctx
+          cp /tmp/const.py /tmp/ctx/const.py
+          printf 'ARG BASE\nFROM ${BASE}\nCOPY const.py /usr/src/supervisor/supervisor/const.py\n' \
+            > /tmp/ctx/Dockerfile
+          cat /tmp/ctx/Dockerfile
 
-          echo "=== 复核（从新镜像里再取一次）==="
-          CID2=$(docker create --entrypoint /bin/true "${IMAGE}:${VER}")
+          docker buildx build \
+            --platform "$PLATFORM" \
+            --build-arg BASE="$SRC" \
+            --tag "${IMAGE}:${VER}" \
+            --tag "${IMAGE}:latest" \
+            --push \
+            /tmp/ctx
+
+          echo "=== 复核（从推送后的镜像里再取一次）==="
+          docker pull --platform "$PLATFORM" "${IMAGE}:${VER}" >/dev/null
+          CID2=$(docker create --platform "$PLATFORM" --entrypoint /bin/true "${IMAGE}:${VER}")
           docker cp "$CID2:/usr/src/supervisor/supervisor/const.py" /tmp/check.py
           docker rm "$CID2" >/dev/null
           grep -n 'URL_HASSIO_VERSION' /tmp/check.py
           grep -qF "$META_URL" /tmp/check.py || { echo "复核失败：镜像里的常量不对" >&2; exit 1; }
           python3 -c "compile(open('/tmp/check.py',encoding='utf-8').read(),'const.py','exec');print('镜像内 const.py 语法 OK')"
-
-          echo "=== 推送 ==="
-          docker push "${IMAGE}:${VER}"
-          docker push "${IMAGE}:latest"
+          echo "架构确认:"; docker manifest inspect "${IMAGE}:${VER}" 2>/dev/null | jq -r '.manifests[]? | "  \(.platform.os)/\(.platform.architecture)"' | head -3 || true
 
       - name: 把包设为公开
         continue-on-error: true
