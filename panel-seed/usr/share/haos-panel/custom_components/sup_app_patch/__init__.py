@@ -61,14 +61,32 @@ ADMIN_PATTERN = re.compile(r".*")
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Patch the HassIOView allowlists for this process."""
-    if "app" in hassio_http.PATHS_NO_AUTH.pattern:
-        _LOGGER.info("Supervisor panel allowlist already patched")
-        return True
+    # 这是「锦上添花」的补丁：任何时候都不能因为这里出错而拖垮 Core 启动
+    # （配置错在 custom_component 里会让整个 HA 起不来，代价太大）。
+    try:
+        missing = [
+            name
+            for name in ("PATHS_NO_AUTH", "PATHS_ADMIN")
+            if not hasattr(hassio_http, name)
+        ]
+        if missing:
+            _LOGGER.warning(
+                "hassio.http 已没有 %s，跳过补丁（Core 结构变了，面板可能打不开）",
+                "/".join(missing),
+            )
+            return True
 
-    hassio_http.PATHS_NO_AUTH = NO_AUTH_PATTERN
-    hassio_http.PATHS_ADMIN = ADMIN_PATTERN
-    _LOGGER.warning(
-        "Supervisor legacy panel allowlist restored: app/ is now readable "
-        "without credentials and admins can use the full Supervisor REST API"
-    )
+        current = getattr(hassio_http.PATHS_NO_AUTH, "pattern", "")
+        if "app" in current:
+            _LOGGER.info("Supervisor panel allowlist already patched")
+            return True
+
+        hassio_http.PATHS_NO_AUTH = NO_AUTH_PATTERN
+        hassio_http.PATHS_ADMIN = ADMIN_PATTERN
+        _LOGGER.warning(
+            "Supervisor legacy panel allowlist restored: app/ is now readable "
+            "without credentials and admins can use the full Supervisor REST API"
+        )
+    except Exception:  # noqa: BLE001 — 绝不能把异常冒泡到 Core 的 setup
+        _LOGGER.exception("补丁未生效，Core 继续启动")
     return True

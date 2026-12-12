@@ -7,7 +7,7 @@ Documentation=https://github.com/spt11cn/haos
 # 平时 inactive，被拉起只会多做一次无谓检查）。
 After=haos-data.service haos-overlay.service mnt-data.mount
 Before=haos-supervisor.service
-RequiresMountsFor=/mnt/data
+RequiresMountsFor=/mnt/data /mnt/overlay
 ConditionPathExists=/usr/share/haos-panel/configuration.yaml
 
 [Service]

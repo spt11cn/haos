@@ -193,6 +193,21 @@ done
 [ -x "$WORK/rootfs/usr/libexec/haos-panel-seed.sh" ] || die "haos-panel-seed.sh 不可执行"
 log "面板固化: $(find "$WORK/rootfs/usr/share/haos-panel" -type f | wc -l) 个素材文件 + seed unit（已断言齐备）"
 
+# ── 5d. 端口策略：Core 用 8123，不抢 :80 ──
+# 冬瓜 overlay 默认 port80_owner=core，会把 Home Assistant Core 放到 :80，
+# 8123 只剩重定向，所有按 8123 配置的书签 / App / 证书全部失效。
+# 全新安装时由这里改镜像默认值；已有设备由 haos-panel-seed.sh 在启动时兜底。
+HTTPPORT="$WORK/rootfs/etc/config/haos-http-port.yaml"
+if [ -f "$HTTPPORT" ]; then
+    if grep -q '^port80_owner:[[:space:]]*core' "$HTTPPORT"; then
+        sed -i 's|^port80_owner:.*|port80_owner: free|' "$HTTPPORT"
+        log "端口策略（镜像默认）core -> free"
+    fi
+    grep -m1 '^port80_owner:' "$HTTPPORT" | sed 's/^/    /'
+else
+    log "警告: 没找到 $HTTPPORT，端口策略未改"
+fi
+
 # ── 6. 版本标记（设备据此判断是否需要升级）──
 printf '%s\n' "$VER" > "$WORK/rootfs/etc/wg-version"
 chmod 644 "$WORK/rootfs/etc/wg-version"

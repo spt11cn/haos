@@ -66,4 +66,18 @@ fi
 
 chmod 644 "$C" 2>/dev/null || true
 [ "$n" -gt 0 ] && log "已补 $n 项到 $H"
+
+# ── 端口策略：Core 回到 8123 ──
+# 冬瓜 overlay 默认 `port80_owner: core`，让 Home Assistant Core 抢占 :80，
+# 8123 只剩 ha-port-follow 的重定向（302 到去掉端口的同路径），
+# 结果所有按 8123 写的书签 / Companion App / 证书配置全部失效。
+# 本镜像统一改成 free：Core 用 8123，Edge Admin 用 8080，:80 空出来。
+HP=/etc/config/haos-http-port.yaml
+if [ -f "$HP" ] && grep -q '^port80_owner:[[:space:]]*core' "$HP" 2>/dev/null; then
+    if sed -i 's|^port80_owner:.*|port80_owner: free|' "$HP" 2>/dev/null; then
+        log "端口策略 core -> free（Core 回到 8123）"
+        systemctl try-restart ha-port-follow.service 2>/dev/null || true
+    fi
+fi
+
 exit 0
