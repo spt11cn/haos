@@ -136,4 +136,42 @@ if [ -f "$HP" ] && grep -q '^port80_owner:[[:space:]]*core' "$HP" 2>/dev/null; t
     fi
 fi
 
+# ── 面板「OS 版本 / HA Core」检测源指向自己的 GitHub ──
+# 冬瓜面板把版本清单 URL 硬编码在 Go 二进制里，而且真正被执行的不是
+# /usr/bin/waxgourd-assistant，而是开机时 bind-mount 过来的
+# /mnt/data/waxgourd/bin/waxgourd-assistant（同一个 inode）——
+# 所以只改镜像里 /usr/bin 那份不生效，必须在启动时改 data 分区这份。
+#
+# 做法：Go 字符串长度是编译期常量，只能等长替换。已知该版本二进制里
+# 旧串位于偏移 8291171，写入前先回读 52 字节比对；不匹配就跳过
+# （vendor 换版本时宁可不动，也不能写坏 rodata 让面板起不来）。
+WG_PB=/mnt/data/waxgourd/bin/waxgourd-assistant
+WG_OLD='http://fw.wghaos.com/ha-factory/waxgourd/system.json'
+WG_NEW='https://spt11cn.github.io/haos-meta/wg/manifest.json'
+WG_OFF=8291171
+if [ -f "$WG_PB" ]; then
+    if grep -qF 'spt11cn.github.io/haos-meta/wg/manifest.json' "$WG_PB" 2>/dev/null; then
+        log "面板版本源已是自己的清单"
+    else
+        wg_hit=$(dd if="$WG_PB" bs=1 skip=$WG_OFF count=52 2>/dev/null)
+        if [ "$wg_hit" = "$WG_OLD" ]; then
+            wg_restart=0
+            if systemctl is-active --quiet waxgourd-wacd 2>/dev/null; then
+                systemctl stop waxgourd-wacd 2>/dev/null || true
+                wg_restart=1
+            fi
+            if printf '%s' "$WG_NEW" | dd of="$WG_PB" bs=1 seek=$WG_OFF conv=notrunc 2>/dev/null; then
+                log "面板版本源 -> $WG_NEW"
+            else
+                log "警告: 面板版本源写入失败（占用或只读）"
+            fi
+            if [ "$wg_restart" = "1" ]; then
+                systemctl start waxgourd-wacd 2>/dev/null || true
+            fi
+        else
+            log "跳过面板版本源：偏移处内容与预期不符（wacd 版本变了）"
+        fi
+    fi
+fi
+
 exit 0

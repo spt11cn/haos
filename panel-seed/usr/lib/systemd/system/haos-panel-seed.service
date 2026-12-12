@@ -6,7 +6,7 @@ Documentation=https://github.com/spt11cn/haos
 # 只排顺序、不用 Wants 主动拉起 haos-data.service（那是首次数据分区迁移用的，
 # 平时 inactive，被拉起只会多做一次无谓检查）。
 After=haos-data.service haos-overlay.service mnt-data.mount
-Before=haos-supervisor.service
+Before=haos-supervisor.service waxgourd-wacd.service
 RequiresMountsFor=/mnt/data /mnt/overlay
 ConditionPathExists=/usr/share/haos-panel/configuration.yaml
 
