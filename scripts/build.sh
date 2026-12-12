@@ -208,6 +208,40 @@ else
     log "警告: 没找到 $HTTPPORT，端口策略未改"
 fi
 
+# ── 5e. 面板「OS 版本 / HA Core」检测源指向自己的 GitHub ──
+# 冬瓜面板与 wgsys 都从 http://fw.wghaos.com/ha-factory/waxgourd/system.json
+# 读版本清单（hassos.tags / core.tags）。把面板二进制里的这个地址换成
+# haos-meta 仓库里的 wg/manifest.json，面板显示的「当前 / 最新 / 可选版本」
+# 就来自我们自己发布过的版本，不再跟着冬瓜服务器走。
+# 注意：Go 字符串长度是编译期常量，替换必须严格等长（52 → 52 字节），
+# 否则运行时会读到相邻 rodata，面板直接崩。
+PANELBIN="$WORK/rootfs/usr/bin/waxgourd-assistant"
+WG_OLD='http://fw.wghaos.com/ha-factory/waxgourd/system.json'
+WG_NEW='https://spt11cn.github.io/haos-meta/wg/manifest.json'
+if [ ! -f "$PANELBIN" ]; then
+    log "警告: 没有 $PANELBIN，跳过面板版本源重定向"
+elif ! grep -aqF "$WG_OLD" "$PANELBIN"; then
+    die "面板二进制里找不到 $WG_OLD，版本源无法重定向（冬瓜换了实现？）"
+else
+    python3 - "$PANELBIN" "$WG_OLD" "$WG_NEW" <<'PY'
+import sys
+path, old, new = sys.argv[1], sys.argv[2].encode(), sys.argv[3].encode()
+if len(old) != len(new):
+    sys.exit(f"长度不等: {len(old)} vs {len(new)}，Go 字符串不能变长/变短")
+data = open(path, 'rb').read()
+n = data.count(old)
+if n != 1:
+    sys.exit(f"预期出现 1 次，实际 {n} 次")
+open(path, 'wb').write(data.replace(old, new))
+print(f"    等长替换 {len(new)} 字节: {old.decode()} -> {new.decode()}")
+PY
+    grep -aqF "$WG_NEW" "$PANELBIN" || die "替换后校验失败"
+    if grep -aqF "$WG_OLD" "$PANELBIN"; then
+        die "旧地址仍存在，替换不彻底"
+    fi
+    log "面板版本源 → $WG_NEW"
+fi
+
 # ── 6. 版本标记（设备据此判断是否需要升级）──
 printf '%s\n' "$VER" > "$WORK/rootfs/etc/wg-version"
 chmod 644 "$WORK/rootfs/etc/wg-version"
