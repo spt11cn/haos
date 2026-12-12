@@ -11,11 +11,11 @@ on:
         type: boolean
         default: false
       upstream:
-        description: '指定上游 tag（留空 = 自动选最新含 generic-aarch64 raucb 的）'
+        description: '指定上游 tag（留空 = 自动选与 os-version.txt 同线的官方正式包）'
         type: string
         default: ''
       version:
-        description: '包版本（留空 = 上游是正式版就跟随上游号，否则用 os-version.txt）'
+        description: '包版本（留空 = 用 os-version.txt，必须与 base 同线）'
         type: string
         default: ''
 
@@ -55,6 +55,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # base 必须和 os-version.txt 同一条版本线（如 18.4.3 → 18.4）。
+          # 否则会拿上游最新（18.7）的 rootfs 打上我们的版本号，设备升完
+          # os-release 与内容不一致，Supervisor 会一直提示有更新。
+          LINE=$(sed -E 's/^([0-9]+\.[0-9]+).*/\1/' os-version.txt)
+          echo "基线版本线: $LINE"
           IN='${{ inputs.upstream }}'
           if [ -n "$IN" ]; then
             TAG="$IN"
@@ -62,21 +67,36 @@ jobs:
           else
             # 必须带 token：runner 出口 IP 是共享的，匿名调用 api.github.com
             # 只有 60 次/小时，随机撞 403（已实际踩到）。
-            TAG=$(curl -fsSL \
+            LIST=$(curl -fsSL \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              'https://api.github.com/repos/home-assistant/operating-system/releases?per_page=40' \
-              | jq -r '[.[] | select(any(.assets[]; (.name | test("^haos_generic-aarch64-.*[.]raucb$"))))] | .[0].tag_name')
+              'https://api.github.com/repos/home-assistant/operating-system/releases?per_page=40')
+            # 只接受纯数字点分的正式 tag，排除 18.4.rc1 这类预发布
+            TAG=$(printf '%s' "$LIST" | jq -r --arg line "$LINE" '
+              [ .[]
+                | select(any(.assets[]; (.name | test("^haos_generic-aarch64-.*[.]raucb$"))))
+                | select(.tag_name | test("^[0-9]+(\\.[0-9]+)+$"))
+                | select(.tag_name == $line or (.tag_name | startswith($line + ".")))
+              ] | .[0].tag_name')
+            if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+              echo "::warning::上游没有 ${LINE} 线的正式 raucb，退回全局最新"
+              TAG=$(printf '%s' "$LIST" | jq -r '
+                [ .[]
+                  | select(any(.assets[]; (.name | test("^haos_generic-aarch64-.*[.]raucb$"))))
+                  | select(.tag_name | test("^[0-9]+(\\.[0-9]+)+$"))
+                ] | .[0].tag_name')
+            fi
             echo "自动选择: $TAG"
           fi
           [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "::error::找不到含 generic-aarch64 raucb 的上游 release"; exit 1; }
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "asset=haos_generic-aarch64-${TAG}.raucb" >> "$GITHUB_OUTPUT"
 
-      # 优先级：dispatch 的 version > 上游正式版号（比 os-version.txt 新就用它）> os-version.txt
-      # 上游只有 RC（如 18.5.rc1）时不能跟随：Release tag 必须是纯数字点分，
-      # 否则 Supervisor 的 AwesomeVersion 比版本会出错、升级卡片不出。
+      # 版本号只能来自 dispatch 输入或 os-version.txt，绝不跟随上游 tag。
+      # 上游只决定「下载哪个官方包当 base」。跟着上游走会出现「号是 18.7、
+      # rootfs 却是 18.4」的包，装上去 os-release 与内容不符、永远提示有更新。
+      # 上游真有新底座时，人工改 os-version.txt 并重跑即可。
       - name: 决定包版本
         id: ver
         env:
@@ -86,23 +106,25 @@ jobs:
           set -euo pipefail
           CUR=$(tr -d '[:space:]' < os-version.txt)
           echo "$CUR" | grep -qE '^[0-9]+(\.[0-9]+)+$' \
-            || { echo "::error::os-version.txt 必须是 18.6 这种形式，实际 '$CUR'"; exit 1; }
+            || { echo "::error::os-version.txt 必须是 18.4.3 这种形式，实际 '$CUR'"; exit 1; }
 
           if [ -n "${INPUT:-}" ]; then
             VER="$INPUT"; SRC="手动指定"
-          elif echo "$UPSTREAM" | grep -qE '^[0-9]+(\.[0-9]+)+$'; then
-            NEWER=$(printf '%s\n%s\n' "$CUR" "$UPSTREAM" | sort -V | tail -1)
-            if [ "$NEWER" = "$UPSTREAM" ] && [ "$UPSTREAM" != "$CUR" ]; then
-              VER="$UPSTREAM"; SRC="跟随上游 $UPSTREAM"
-            else
-              VER="$CUR"; SRC="os-version.txt（上游 $UPSTREAM 不比它新）"
-            fi
           else
-            VER="$CUR"; SRC="os-version.txt（上游 $UPSTREAM 是预发布，不跟随）"
+            VER="$CUR"; SRC="os-version.txt（base 取自上游 $UPSTREAM）"
           fi
 
           echo "$VER" | grep -qE '^[0-9]+(\.[0-9]+)+$' \
             || { echo "::error::包版本不合法: '$VER'"; exit 1; }
+
+          # 版本号必须与 base 同线，防止再次出现号与内容脱节
+          BASE_LINE=$(printf '%s' "$UPSTREAM" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
+          VER_LINE=$(printf '%s' "$VER" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
+          if [ "$BASE_LINE" != "$VER_LINE" ]; then
+            echo "::error::包版本 $VER 与 base $UPSTREAM 不同线（$VER_LINE vs $BASE_LINE），会做出号与内容不符的包"
+            exit 1
+          fi
+
           echo "ver=$VER" >> "$GITHUB_OUTPUT"
           echo "包版本: $VER ← $SRC"
 
