@@ -174,4 +174,19 @@ if [ -f "$WG_PB" ]; then
     fi
 fi
 
+# ── wacd 让出 8124：面板升级按钮由 wg-panel-proxy 接管 ──
+# 已经在用的设备，/etc/config 是持久化副本（老的是 port: 8124），不跟着镜像改，
+# 所以这里每次开机（本单元 Before=waxgourd-wacd.service）把它挪到 8125，
+# 否则 wacd 会和代理抢 8124，代理起不来、面板整页打不开。
+WACD_YAML=/etc/config/waxgourd-wacd.yaml
+if [ -f "$WACD_YAML" ]; then
+    if grep -qE '^[[:space:]]+port:[[:space:]]*8124[[:space:]]*$' "$WACD_YAML" 2>/dev/null; then
+        if sed -i -E 's/^([[:space:]]+)port:[[:space:]]*8124[[:space:]]*$/\1port: 8125/' "$WACD_YAML" 2>/dev/null; then
+            log "wacd 端口 8124 -> 8125（8124 交给 wg-panel-proxy）"
+        else
+            log "警告: wacd 端口迁移失败，面板代理可能占不到 8124"
+        fi
+    fi
+fi
+
 exit 0

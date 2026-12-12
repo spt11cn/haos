@@ -276,6 +276,36 @@ if [ -f "$SEEDCONF" ]; then
 fi
 log "已移除冬瓜预初始化 seed（8124 首次配置向导恢复）"
 
+# ── 5g. 8124 面板前置代理：把「系统升级」按钮换成我们自己的 GitHub OTA ──
+# 面板的升级按钮在 wacd 内部拼地址、依赖冬瓜固件标识（OS_SUBID），我们的
+# 自建镜像上永远报「未找到OS_SUBID」，换 wgsys 也救不了。所以让 wacd 退到 8125，
+# 由 wg-panel-proxy 占 8124：普通请求（含 WebSocket）反代，升级两个接口自己接管。
+PROXY_BIN="$OTADIR/wg-panel-proxy"
+[ -f "$PROXY_BIN" ] || die "缺 $PROXY_BIN（由 CI 交叉编译；本地构建请先 GOOS=linux GOARCH=arm64 go build）"
+MAGIC=$(dd if="$PROXY_BIN" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+MACH=$(dd if="$PROXY_BIN" bs=1 skip=18 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
+[ "$MAGIC" = "7f454c46" ] || die "wg-panel-proxy 不是 ELF 文件"
+[ "$MACH" = "b700" ] || die "wg-panel-proxy 不是 aarch64（e_machine=$MACH）"
+install -m 0755 "$PROXY_BIN" "$WORK/rootfs/usr/bin/wg-panel-proxy"
+install -m 0644 "$OTADIR/panel-proxy.service" \
+        "$WORK/rootfs/usr/lib/systemd/system/wg-panel-proxy.service"
+chown 0:0 "$WORK/rootfs/usr/bin/wg-panel-proxy" \
+          "$WORK/rootfs/usr/lib/systemd/system/wg-panel-proxy.service"
+ln -sfn /usr/lib/systemd/system/wg-panel-proxy.service \
+        "$SEED_WANTS/wg-panel-proxy.service"
+[ -L "$SEED_WANTS/wg-panel-proxy.service" ] || die "面板代理 unit 没进 multi-user.target.wants"
+
+# wacd 让出 8124（镜像默认值；已初始化设备由 haos-panel-seed.sh 在启动时改）
+WACD_YAML="$WORK/rootfs/etc/config/waxgourd-wacd.yaml"
+if [ -f "$WACD_YAML" ]; then
+    if grep -qE '^[[:space:]]+port:[[:space:]]*8124[[:space:]]*$' "$WACD_YAML"; then
+        sed -i -E 's/^([[:space:]]+)port:[[:space:]]*8124[[:space:]]*$/\1port: 8125/' "$WACD_YAML"
+    fi
+    grep -qE '^[[:space:]]+port:[[:space:]]*8125[[:space:]]*$' "$WACD_YAML" \
+        || die "wacd 端口没改到 8125，会和面板代理抢 8124"
+    log "wacd 端口 → 8125（8124 交给 wg-panel-proxy）"
+fi
+
 # ── 6. 版本标记（设备据此判断是否需要升级）──
 printf '%s\n' "$VER" > "$WORK/rootfs/etc/wg-version"
 chmod 644 "$WORK/rootfs/etc/wg-version"

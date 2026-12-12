@@ -167,6 +167,22 @@ jobs:
           openssl x509 -in rauc/dev.crt -noout -subject
           openssl x509 -in rauc/ca.crt -noout -subject
 
+      - name: 安装 Go（面板代理交叉编译）
+        if: steps.dup.outputs.skip != '1'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: 构建面板前置代理（linux/arm64）
+        if: steps.dup.outputs.skip != '1'
+        run: |
+          set -euo pipefail
+          cd os-ota/proxy
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
+            go build -trimpath -ldflags "-s -w" -o ../wg-panel-proxy .
+          ls -l ../wg-panel-proxy
+          file ../wg-panel-proxy
+
       - name: 构建
         if: steps.dup.outputs.skip != '1'
         id: build

@@ -14,3 +14,6 @@ base.raucb
 .DS_Store
 Thumbs.db
 __pycache__/
+
+# 交叉编译产物（CI 生成，不入库）
+os-ota/wg-panel-proxy

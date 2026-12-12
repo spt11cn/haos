@@ -1,0 +1,13 @@
+[Unit]
+Description=Waxgourd panel front proxy (8124 -> wacd 8125, OS upgrade -> spt11cn/haos)
+After=network.target waxgourd-wacd.service
+Wants=waxgourd-wacd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/wg-panel-proxy -listen 0.0.0.0:8124 -upstream http://127.0.0.1:8125
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
