@@ -1,0 +1,73 @@
+#!/bin/sh
+# wg-ota —— 自建 HAOS OTA（从 spt11cn/haos 的 GitHub Release 下载并安装）
+#
+#   wg-ota [<版本>]     不给版本时取 GitHub 最新 release tag
+#
+# 由 /usr/bin/wgsys 包装脚本在收到 `wgsys os -U <ver>` 时调用。
+# 日志 /mnt/data/wg-ota.log，包临时落在 /mnt/data/ota/。
+
+set -u
+LOG=/mnt/data/wg-ota.log
+REPO=${WG_OTA_REPO:-spt11cn/haos}
+SLUG=${WG_OTA_SLUG:-haos_generic-aarch64}
+DIR=/mnt/data/ota
+API="https://api.github.com/repos/$REPO/releases/latest"
+
+say() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null; }
+
+VER=${1:-}
+mkdir -p "$DIR" || exit 1
+say "=== wg-ota start (want='${VER:-latest}') ==="
+
+if [ -z "$VER" ] || [ "$VER" = "latest" ]; then
+    VER=$(curl -fsSL --connect-timeout 20 "$API" 2>/dev/null \
+          | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+fi
+case "$VER" in
+    ''|*[!0-9.]*)
+        say "拒绝：版本号异常 '$VER'"
+        exit 1 ;;
+esac
+say "目标版本 $VER"
+
+ASSET="${SLUG}-${VER}.raucb"
+URL="https://github.com/$REPO/releases/download/$VER/$ASSET"
+PKG="$DIR/$ASSET"
+
+# 已经装的就是这个版本就不折腾了
+CUR=$(sed -n 's/^VERSION_ID=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -1)
+if [ "$CUR" = "$VER" ]; then
+    say "当前已是 $VER，无需升级"
+    exit 0
+fi
+
+say "下载 $URL"
+curl -fL --retry 3 --connect-timeout 20 -o "$PKG.part" "$URL" >>"$LOG" 2>&1
+if [ $? -ne 0 ] || [ ! -s "$PKG.part" ]; then
+    say "下载失败"
+    rm -f "$PKG.part"
+    exit 1
+fi
+SIZE=$(stat -c %s "$PKG.part" 2>/dev/null || echo 0)
+say "下载完成 $SIZE 字节"
+# 正常 raucb 约 210 MB；明显不对的包直接丢弃，避免把设备写坏
+if [ "$SIZE" -lt 100000000 ]; then
+    say "包大小异常，放弃安装"
+    rm -f "$PKG.part"
+    exit 1
+fi
+mv -f "$PKG.part" "$PKG"
+
+say "rauc install $PKG（不加 --keyring，走系统 keyring）"
+rauc install "$PKG" >>"$LOG" 2>&1
+RC=$?
+if [ $RC -ne 0 ]; then
+    say "rauc install 失败 rc=$RC"
+    exit $RC
+fi
+say "安装完成，写入对侧槽；标记完成并重启切槽"
+rm -f "$PKG"
+sync
+# Supervisor 起来后会自己 mark-good；这里只需要切槽
+(sleep 2; /sbin/reboot) &
+exit 0

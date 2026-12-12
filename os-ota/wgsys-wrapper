@@ -1,0 +1,26 @@
+#!/bin/sh
+# wgsys 包装（装在镜像 /usr/bin/wgsys，冬瓜原版保留为 /usr/bin/wgsys.real）
+#
+# 只换掉「系统 OTA」这一条路径：
+#   wgsys os -U <版本>  →  /usr/libexec/wg-ota <版本>   （我们自己的 GitHub Release）
+# 其余子命令（image/reset/su/passwd/http-port/sshd/snippets…）原样透传，
+# 避免动到冬瓜的容器、镜像与修复逻辑。
+#
+# 调用记录写在 /mnt/data/wgsys-calls.log，排查用。
+
+LOG=/mnt/data/wgsys-calls.log
+printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null
+
+if [ "${1:-}" = "os" ]; then
+    shift
+    ver=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -U|--update-version) ver=${2:-}; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    exec /usr/libexec/wg-ota "$ver"
+fi
+
+exec /usr/bin/wgsys.real "$@"

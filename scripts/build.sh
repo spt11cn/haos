@@ -242,6 +242,40 @@ PY
     log "面板版本源 → $WG_NEW"
 fi
 
+# ── 5f. 面板「系统升级」改走自建 GitHub，并放开首次配置向导 ──
+# 面板点「升级」最终落到 `wgsys os -U <版本>`，那条路径下的是冬瓜自家固件
+# （compatible 对不上，装了等于换系统）。这里把 wgsys 换成包装脚本：
+#   os 子命令 → /usr/libexec/wg-ota（拉 spt11cn/haos 的 Release，rauc install）
+#   其余子命令 → 原版 /usr/bin/wgsys.real 原样透传
+OTADIR="$REPO/os-ota"
+[ -f "$OTADIR/wg-ota" ] || die "缺 $OTADIR/wg-ota"
+[ -f "$OTADIR/wgsys-wrapper" ] || die "缺 $OTADIR/wgsys-wrapper"
+WGSYS="$WORK/rootfs/usr/bin/wgsys"
+[ -f "$WGSYS" ] || die "镜像里没有 /usr/bin/wgsys，无法接管系统升级"
+# 原版留一份（abe 加密脚本，改名不影响执行：shebang 会把自身路径交给 /usr/bin/abe）
+if [ ! -f "$WGSYS.real" ]; then
+    mv "$WGSYS" "$WGSYS.real"
+fi
+install -m 0755 "$OTADIR/wgsys-wrapper" "$WGSYS"
+install -m 0755 "$OTADIR/wg-ota" "$WORK/rootfs/usr/libexec/wg-ota"
+chown 0:0 "$WGSYS" "$WGSYS.real" "$WORK/rootfs/usr/libexec/wg-ota"
+[ -x "$WGSYS" ] && [ -x "$WGSYS.real" ] || die "wgsys 包装/原版权限不对"
+grep -q '/usr/libexec/wg-ota' "$WGSYS" || die "wgsys 包装脚本没指向 wg-ota"
+grep -q 'wgsys.real' "$WGSYS" || die "wgsys 包装脚本没透传原版"
+log "系统升级 → wg-ota（自建 GitHub）；原版保留为 /usr/bin/wgsys.real"
+
+# 冬瓜「预初始化镜像」seed：开机把 setup.store 写成「已完成」，导致 8124 首次
+# 配置向导永不出现。要保留向导就必须把这个 ExecStartPre 去掉。
+SEEDCONF="$WORK/rootfs/usr/lib/systemd/system/waxgourd-wacd.service.d/seed.conf"
+if [ -f "$SEEDCONF" ]; then
+    rm -f "$SEEDCONF"
+    rmdir "$(dirname "$SEEDCONF")" 2>/dev/null || true
+fi
+if [ -f "$SEEDCONF" ]; then
+    die "seed.conf 没删掉，向导仍会被跳过"
+fi
+log "已移除冬瓜预初始化 seed（8124 首次配置向导恢复）"
+
 # ── 6. 版本标记（设备据此判断是否需要升级）──
 printf '%s\n' "$VER" > "$WORK/rootfs/etc/wg-version"
 chmod 644 "$WORK/rootfs/etc/wg-version"
