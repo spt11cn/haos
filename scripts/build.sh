@@ -154,6 +154,38 @@ grep -E '^(VERSION|VERSION_ID|PRETTY_NAME|CPE_NAME)=' "$OSREL" | sed 's/^/    /'
 grep -q "^CPE_NAME=cpe:2.3:o:home-assistant:haos:${VER}:" "$OSREL" \
     || die "CPE_NAME 没改成 $VER，Supervisor 会判断错版本"
 
+# ── 5c. 固化原版 Supervisor 面板（重刷 / 恢复出厂后依然自带）──
+# Core 2026.11/2026.12 的 hassio allowlist 不含 app/，官方 iframe 面板
+# /api/hassio/app/entrypoint.js 被挡成 401；冬瓜 HAOS 是 patch 这两条白名单才好用。
+# 我们的等价物是 custom_component `sup_app_patch`，但它必须落在 /config
+# (data 分区) 才会被加载，换槽/重刷后可能不在。所以镜像里放一份素材，由
+# haos-panel-seed.service 每次启动补进 /config（只补缺失，不覆盖用户改动）。
+SEEDDIR="$REPO/panel-seed"
+[ -d "$SEEDDIR/usr" ] || die "缺 panel-seed/usr（面板固化素材）"
+cp -a "$SEEDDIR/usr/." "$WORK/rootfs/usr/"
+chmod 0755 "$WORK/rootfs/usr/libexec/haos-panel-seed.sh"
+chmod 0644 "$WORK/rootfs/usr/lib/systemd/system/haos-panel-seed.service"
+find "$WORK/rootfs/usr/share/haos-panel" -type d -exec chmod 0755 {} +
+find "$WORK/rootfs/usr/share/haos-panel" -type f -exec chmod 0644 {} +
+chown 0:0 "$WORK/rootfs/usr/libexec/haos-panel-seed.sh" \
+           "$WORK/rootfs/usr/lib/systemd/system/haos-panel-seed.service"
+chown -R 0:0 "$WORK/rootfs/usr/share/haos-panel"
+SEED_WANTS="$WORK/rootfs/etc/systemd/system/multi-user.target.wants"
+mkdir -p "$SEED_WANTS"
+ln -sfn /usr/lib/systemd/system/haos-panel-seed.service \
+        "$SEED_WANTS/haos-panel-seed.service"
+for f in usr/share/haos-panel/configuration.yaml \
+         usr/share/haos-panel/www/supervisor-entry.js \
+         usr/share/haos-panel/custom_components/sup_app_patch/__init__.py \
+         usr/share/haos-panel/custom_components/sup_app_patch/manifest.json \
+         usr/libexec/haos-panel-seed.sh \
+         usr/lib/systemd/system/haos-panel-seed.service \
+         etc/systemd/system/multi-user.target.wants/haos-panel-seed.service; do
+    [ -e "$WORK/rootfs/$f" ] || die "面板固化缺 $f"
+done
+[ -x "$WORK/rootfs/usr/libexec/haos-panel-seed.sh" ] || die "haos-panel-seed.sh 不可执行"
+log "面板固化: $(find "$WORK/rootfs/usr/share/haos-panel" -type f | wc -l) 个素材文件 + seed unit（已断言齐备）"
+
 # ── 6. 版本标记（设备据此判断是否需要升级）──
 printf '%s\n' "$VER" > "$WORK/rootfs/etc/wg-version"
 chmod 644 "$WORK/rootfs/etc/wg-version"

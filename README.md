@@ -37,6 +37,8 @@ scripts/build.sh              主流程（可本地跑：sudo bash scripts/build
 scripts/patch-supervisor.py   改 URL_HASSIO_VERSION + 语法自检
 scripts/apply-overlay.sh      把增量铺到 rootfs
 scripts/verify.sh             逐条校验
+panel-seed/usr/               面板固化素材（sup_app_patch + 侧边栏入口 + 最小配置），
+                              由 build.sh 铺进 rootfs，开机由 unit 补进 /config
 rauc/ca.crt                   验签根（公开，自签 CA 证书）
 rauc/dev.crt                  签名证书（公开）
 data/overlay-18.5.tar.xz      镜像增量数据包（26 MB）
@@ -113,6 +115,66 @@ gh workflow run supervisor.yml -R spt11cn/haos -f version=2026.12.3
 
 > 别在设备上去改 `/usr/sbin/haos-supervisor`：root 是 erofs（`ro`），改不动，
 > 而且换槽就没了。这条必须走在 `build.sh` 第 5b 段里。
+
+## 固化原版 Supervisor 面板（sup_app_patch）
+
+侧边栏那个 Supervisor 面板是 **Supervisor 自带的官方前端**，通过 `panel_custom`
++ iframe 加载 `/api/hassio/app/entrypoint.js`。Core 2026.11 / 2026.12 的
+`hassio/http.py` 把两条 allowlist 都收紧了：
+
+```
+PATHS_NO_AUTH  只有 (store/)?addons/<slug>/(logo|icon)
+PATHS_ADMIN    只有 backups / logs / changelog / documentation
+```
+
+`app/entrypoint.js` 两条都不匹配 → 401（任何身份）。**这不是升级改坏的**：官方
+2026.11.0 与 2026.12.2 这两条逐字相同，官方 HAOS 本来就不给旧 iframe 面板开门
+（Supervisor 侧一直是好的，`supervisor/api/panel/entrypoint.js` 和前端都还在，
+它自己的 `SecurityMiddleware` 早把 `/app/*.js` 列成 passthrough）。
+
+冬瓜 HAOS 的做法就是 patch 这两条白名单（实测它 131 上 `/api/hassio/app/*` 免认证
+200，而 `/api/hassio/supervisor/info` 带 admin token 仍 401，说明它的 admin 名单比
+我们更窄）。我们的等价物是 custom_component `sup_app_patch`。
+
+**为什么还要往镜像里放一份**：custom_component 必须落在 `/config/custom_components`
+才会被加载，而 `/config` 在 data 分区 —— 换槽、OTA 都不受影响，但**重刷镜像 /
+恢复出厂会让它消失**。所以镜像自带素材，开机补进去。
+
+`panel-seed/usr/` 三个东西（`build.sh` 第 5c 段铺进 rootfs）：
+
+| 路径 | 作用 |
+|---|---|
+| `usr/share/haos-panel/custom_components/sup_app_patch/` | 补 allowlist 的组件（每次 Core 启动重新 patch，升级不丢） |
+| `usr/share/haos-panel/www/supervisor-entry.js` | 侧边栏入口，一跳落到 `/hassio/system` |
+| `usr/share/haos-panel/configuration.yaml` | 最小配置（`default_config` + 两条 `panel_custom` + `sup_app_patch:`） |
+| `usr/libexec/haos-panel-seed.sh` | 播种脚本（`haos-panel-seed.service` 的 ExecStart） |
+
+开机时序：`haos-data.service` → `haos-overlay.service` → **`haos-panel-seed.service`**
+→ `haos-supervisor.service`。必须早于 Supervisor，否则它会先写一份官方默认
+`configuration.yaml`，这一轮就白跑了。
+
+**原则是只补缺失**，四种情况都实测过：
+
+| 数据分区状态 | 行为 |
+|---|---|
+| 全新（`/config` 不存在） | 铺完整最小配置 + 三个文件（4 项） |
+| 已有配置、缺 `sup_app_patch:` | 只补组件两文件 + 追加一行，用户改过的 `configuration.yaml` / JS 一律不动 |
+| 全都齐备 | 零改动 |
+| `/mnt/data/haos-panel-seed.disabled` 存在 | 整体跳过 |
+
+关掉：
+```bash
+touch /mnt/data/haos-panel-seed.disabled     # 下次开机起不再播种
+rm -rf /config/custom_components/sup_app_patch
+sed -i '/^sup_app_patch:/d' /config/configuration.yaml
+```
+
+验证（设备上）：
+```bash
+systemctl status haos-panel-seed          # 应为 active (exited)
+journalctl -u haos-panel-seed -b          # 有「已补 N 项」或直接无输出（已齐备）
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8123/api/hassio/app/entrypoint.js   # 期望 200
+```
 
 ## 发布
 

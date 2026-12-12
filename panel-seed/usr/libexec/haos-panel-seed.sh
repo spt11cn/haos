@@ -1,0 +1,69 @@
+#!/bin/sh
+# haos-panel-seed.sh — 把「官方原版 Supervisor 系统页」的依赖补进 /config
+#
+# 背景
+#   Core 2026.11 / 2026.12 收紧了 hassio 的 allowlist（hassio/http.py）：
+#     PATHS_NO_AUTH  只有 (store/)?addons/<slug>/(logo|icon)
+#     PATHS_ADMIN    只有 backups / logs / changelog / documentation
+#   官方原版面板的 iframe 入口 /api/hassio/app/entrypoint.js 两条都不匹配 -> 401，
+#   所以侧边栏那个 Supervisor 面板在官方 HAOS 上一直是打不开的。
+#   冬瓜 HAOS 是直接 patch 这两条白名单才让它继续可用；本镜像用 custom_component
+#   sup_app_patch 做同一件事（每次 Core 启动重新 patch，升级不丢）。
+#
+# 为什么需要这个脚本
+#   custom_component 必须落在 /config/custom_components 才会被加载，而 /config 在
+#   data 分区，不随 system.img 换槽、也不进 OTA 包。镜像里放一份副本，每次启动
+#   补进 /config —— 重刷、恢复出厂、换槽之后都还在。
+#
+# 原则
+#   只补缺失。用户删掉的、改过的文件一律不动（除非他连 configuration.yaml 都删了）。
+#   关掉：touch /mnt/data/haos-panel-seed.disabled
+set -u
+
+SEED=/usr/share/haos-panel
+H=/mnt/data/supervisor/homeassistant
+FLAG=/mnt/data/haos-panel-seed.disabled
+
+log() { echo "haos-panel-seed: $*"; }
+
+[ -f "$FLAG" ] && { log "disabled by $FLAG"; exit 0; }
+[ -f "$SEED/configuration.yaml" ] || { log "seed 缺失: $SEED"; exit 0; }
+mountpoint -q /mnt/data 2>/dev/null || { log "/mnt/data 未挂载，跳过"; exit 0; }
+
+n=0
+
+# put <相对 /config 的路径>：目标已存在就跳过
+put() {
+    src="$SEED/$1"
+    dst="$H/$1"
+    [ -f "$src" ] || return 0
+    [ -e "$dst" ] && return 0
+    mkdir -p "${dst%/*}" 2>/dev/null || return 1
+    cp "$src" "$dst" 2>/dev/null || return 1
+    n=$((n + 1))
+}
+
+if [ ! -d "$H" ]; then
+    # 全新数据分区：先铺最小配置。Core 见到 configuration.yaml 已存在，
+    # 就不会再生成官方默认版，面板首启即生效。
+    mkdir -p "$H" 2>/dev/null || exit 0
+    if cp "$SEED/configuration.yaml" "$H/configuration.yaml" 2>/dev/null; then
+        n=$((n + 1))
+    fi
+fi
+
+put www/supervisor-entry.js
+put custom_components/sup_app_patch/__init__.py
+put custom_components/sup_app_patch/manifest.json
+
+# configuration.yaml 里没有 sup_app_patch: 就补一行（幂等，不重写整文件）
+C="$H/configuration.yaml"
+if [ -f "$C" ] && ! grep -q '^sup_app_patch:' "$C" 2>/dev/null; then
+    if printf '\nsup_app_patch:\n' >> "$C" 2>/dev/null; then
+        n=$((n + 1))
+    fi
+fi
+
+chmod 644 "$C" 2>/dev/null || true
+[ "$n" -gt 0 ] && log "已补 $n 项到 $H"
+exit 0

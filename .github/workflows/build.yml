@@ -195,6 +195,6 @@ jobs:
             echo "| 产物 | \`${{ steps.build.outputs.file }}\` |"
             echo ""
             echo '```'
-            grep -E 'system.img|compatible|完成|keyring' /tmp/build.log || true
+            grep -E 'system.img|compatible|完成|keyring|面板固化|seed' /tmp/build.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

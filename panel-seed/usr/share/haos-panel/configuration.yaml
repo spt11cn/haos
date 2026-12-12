@@ -1,0 +1,33 @@
+# 自建 HAOS 预置的 Home Assistant 最小配置
+#
+# 只在「/config 还是空的」（全新刷机 / 恢复出厂）时由 haos-panel-seed.service
+# 铺进来。已有的设备不会被覆盖 —— 那条路径上只做两件事：
+#   1) 补缺失的 custom_components/sup_app_patch 与 www/supervisor-entry.js
+#   2) configuration.yaml 里没有 `sup_app_patch:` 就补一行
+#
+# 目的：让官方原版「Supervisor 系统页」开箱可用。
+# Core 2026.11/2026.12 的 hassio allowlist 不含 app/，iframe 入口
+# /api/hassio/app/entrypoint.js 会被挡成 401；sup_app_patch 就是补这两条白名单
+# 的 custom_component（冬瓜 HAOS 的等价做法）。
+
+default_config:
+
+panel_custom:
+  # 官方 Supervisor 自带前端，iframe 嵌 entrypoint（靠 sup_app_patch 放行）
+  - name: hassio-main
+    url_path: hassio
+    sidebar_icon: mdi:home-assistant
+    module_url: /api/hassio/app/entrypoint.js
+    embed_iframe: true
+    trust_external_script: false
+    require_admin: true
+
+  # 侧边栏上唯一可见的入口，一跳就落在 /hassio/system
+  - name: supervisor-entry
+    url_path: supervisor
+    sidebar_title: Supervisor
+    sidebar_icon: mdi:home-assistant
+    module_url: /local/supervisor-entry.js
+    require_admin: true
+
+sup_app_patch:

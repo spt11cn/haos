@@ -1,0 +1,10 @@
+{
+  "domain": "sup_app_patch",
+  "name": "Supervisor legacy panel allowlist",
+  "version": "1.0.0",
+  "documentation": "https://github.com/spt11cn",
+  "dependencies": ["hassio"],
+  "codeowners": ["@spt11cn"],
+  "requirements": [],
+  "iot_class": "local_polling"
+}
