@@ -14,6 +14,10 @@ on:
         description: '指定上游 tag（留空 = 自动选最新含 generic-aarch64 raucb 的）'
         type: string
         default: ''
+      version:
+        description: '包版本（留空 = 上游是正式版就跟随上游号，否则用 os-version.txt）'
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -34,17 +38,6 @@ jobs:
     steps:
       - name: 检出
         uses: actions/checkout@v4
-
-      - name: 决定包版本
-        id: ver
-        run: |
-          set -euo pipefail
-          VER=$(tr -d '[:space:]' < os-version.txt)
-          # 必须是纯数字点分：Supervisor 用 AwesomeVersion 比较版本才能显示升级卡片
-          echo "$VER" | grep -qE '^[0-9]+(\.[0-9]+)+$' \
-            || { echo "::error::os-version.txt 必须是 18.6 这种形式，实际 '$VER'"; exit 1; }
-          echo "ver=$VER" >> "$GITHUB_OUTPUT"
-          echo "包版本: $VER"
 
       - name: 安装工具
         run: |
@@ -80,6 +73,38 @@ jobs:
           [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "::error::找不到含 generic-aarch64 raucb 的上游 release"; exit 1; }
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "asset=haos_generic-aarch64-${TAG}.raucb" >> "$GITHUB_OUTPUT"
+
+      # 优先级：dispatch 的 version > 上游正式版号（比 os-version.txt 新就用它）> os-version.txt
+      # 上游只有 RC（如 18.5.rc1）时不能跟随：Release tag 必须是纯数字点分，
+      # 否则 Supervisor 的 AwesomeVersion 比版本会出错、升级卡片不出。
+      - name: 决定包版本
+        id: ver
+        env:
+          INPUT: ${{ inputs.version }}
+          UPSTREAM: ${{ steps.pick.outputs.tag }}
+        run: |
+          set -euo pipefail
+          CUR=$(tr -d '[:space:]' < os-version.txt)
+          echo "$CUR" | grep -qE '^[0-9]+(\.[0-9]+)+$' \
+            || { echo "::error::os-version.txt 必须是 18.6 这种形式，实际 '$CUR'"; exit 1; }
+
+          if [ -n "${INPUT:-}" ]; then
+            VER="$INPUT"; SRC="手动指定"
+          elif echo "$UPSTREAM" | grep -qE '^[0-9]+(\.[0-9]+)+$'; then
+            NEWER=$(printf '%s\n%s\n' "$CUR" "$UPSTREAM" | sort -V | tail -1)
+            if [ "$NEWER" = "$UPSTREAM" ] && [ "$UPSTREAM" != "$CUR" ]; then
+              VER="$UPSTREAM"; SRC="跟随上游 $UPSTREAM"
+            else
+              VER="$CUR"; SRC="os-version.txt（上游 $UPSTREAM 不比它新）"
+            fi
+          else
+            VER="$CUR"; SRC="os-version.txt（上游 $UPSTREAM 是预发布，不跟随）"
+          fi
+
+          echo "$VER" | grep -qE '^[0-9]+(\.[0-9]+)+$' \
+            || { echo "::error::包版本不合法: '$VER'"; exit 1; }
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "包版本: $VER ← $SRC"
 
       - name: 是否已构建过
         id: dup

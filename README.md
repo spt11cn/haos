@@ -32,13 +32,19 @@
 
 ```
 .github/workflows/build.yml   每天 UTC 03:17 检查上游，有新就构建
+.github/workflows/supervisor.yml  每月一次 / 手动：派生 Supervisor 镜像（改 const.py 一个常量）
 scripts/build.sh              主流程（可本地跑：sudo bash scripts/build.sh ...）
+scripts/patch-supervisor.py   改 URL_HASSIO_VERSION + 语法自检
 scripts/apply-overlay.sh      把增量铺到 rootfs
 scripts/verify.sh             逐条校验
 rauc/ca.crt                   验签根（公开，自签 CA 证书）
 rauc/dev.crt                  签名证书（公开）
 data/overlay-18.5.tar.xz      镜像增量数据包（26 MB）
+os-version.txt                包版本（纯数字点分）
 ```
+
+配套另有一个仓 `spt11cn/haos-meta`：GitHub Pages 上的 `stable.json`，
+管版本号（`hassos`、`supervisor`）和下载模板（`ota`）。Supervisor 只读这一个文件。
 
 签名私钥 `rauc/dev.key` **不在仓库里**，存在 repository secret `RAUC_DEV_KEY_B64`（base64）。
 
@@ -50,9 +56,67 @@ data/overlay-18.5.tar.xz      镜像增量数据包（26 MB）
 
 要指定版本就手动触发，把 tag 填进 `upstream`。
 
+包版本（Release tag）来自 `os-version.txt`，必须是纯数字点分（`18.7`），
+因为 Supervisor 用 `AwesomeVersion` 比较版本才会显示升级卡片，
+带 `-wg.N` 这类后缀有解析风险。
+
+- 上游 tag 本身是纯数字且比 `os-version.txt` 新 → **自动跟随**，用上游号（如 18.8）
+- 上游只有 RC（`18.5.rc1`）→ 退回 `os-version.txt`
+- 手动触发时填 `version` 输入框可直接指定，优先于以上两者
+
+## 接管 Supervisor：让 HA 里出现原生升级卡片
+
+官方 Supervisor 的版本源写死在它自己镜像的 `supervisor/const.py`：
+
+```python
+URL_HASSIO_VERSION = "https://version.home-assistant.io/stable.json"
+```
+
+这一个常量同时管三件事，所以只改它一个就够：
+
+| 用途 | 代码位置 |
+|---|---|
+| OS 有没有新版本 | `updater.py` → `self.version_hassos` |
+| **Supervisor 自己**有没有新版本 | `updater.py:268` → `URL_HASSIO_VERSION.format(channel=...)` |
+| 升级卡片里那个「版本号」 | `hassos` 实体 |
+
+接管要做三层，缺一层就会在某个环节退回官方：
+
+```
+① OS 层   /usr/sbin/haos-supervisor   SUPERVISOR_IMAGE → ghcr.io/spt11cn/<arch>-hassio-supervisor
+                                      （以及镜像缺失时回退读的 STABLE_JSON → 我们的 meta）
+              ↓ 启动容器
+② 镜像层   ghcr.io/spt11cn/aarch64-hassio-supervisor:<ver>
+              const.py: URL_HASSIO_VERSION → https://spt11cn.github.io/haos-meta/stable.json
+              ↓ 拉版本数据
+③ 数据层   spt11cn/haos-meta/stable.json（GitHub Pages 托管）
+              hassos.generic-aarch64 = 18.7
+              ota        = github.com/spt11cn/haos/releases/download/{version}/haos_{board}-{version}.raucb
+              supervisor = 2026.12.2   ← 冻结成「我们真正推上去的那个版本」
+              images.supervisor = ghcr.io/spt11cn/{arch}-hassio-supervisor
+```
+
+①③ 由本仓负责，② 由 `spt11cn/haos` 的 `supervisor.yml` 负责：
+
+```bash
+# 官方 Supervisor 升到 2026.12.3 之后
+gh workflow run supervisor.yml -R spt11cn/haos -f version=2026.12.3
+# 再改 haos-meta 的 supervisor-version.txt 为 2026.12.3 并 commit
+```
+
+两件事必须**同时**做。只推镜像不改 meta，meta 里的 `supervisor` 还是旧值，
+卡片显示「已是最新」，永远不会升；只改 meta 不推镜像，
+`haos-supervisor` 会去拉一个不存在的 tag，开机卡在 Starting Supervisor。
+
+反向的好处：meta 里 `supervisor` 冻结在当前版本，Supervisor 的
+`version_latest == version`，`auto_update` 开着也不会去装官方镜像 —— 补丁不会被打掉。
+
+> 别在设备上去改 `/usr/sbin/haos-supervisor`：root 是 erofs（`ro`），改不动，
+> 而且换槽就没了。这条必须走在 `build.sh` 第 5b 段里。
+
 ## 发布
 
-tag 形如 `18.5.rc1-wg.3`。每次构建附三个资产：
+tag 就是包版本，形如 `18.7`。每次构建附三个资产：
 
 | 资产 | 用途 |
 |---|---|
@@ -60,12 +124,21 @@ tag 形如 `18.5.rc1-wg.3`。每次构建附三个资产：
 | `*.raucb.sha256` | 校验 |
 | `latest.txt` | 两行：版本号、文件名。设备只读这个 |
 
-如果是同一个上游版本重复构建（改了 overlay），`-wg.N` 的 N 会递增，
-设备凭 `/etc/wg-version` 判断是否需要升级。
-
 ## 设备升级
 
-设备上（ttyd 或 SSH）：
+**常规做法：HA 界面点。** 接管 Supervisor 之后，「设置 → 更新」里的
+`Home Assistant OS` 卡片就是我们的包，点「安装」→ 自动下到非运行槽 →
+提示重启 → 重启进新槽。和官方 HAOS 一模一样的体验，不用碰命令行。
+
+命令行等价操作（Supervisor 原生流程）：
+
+```bash
+ha os update --version 18.8   # 下载 + rauc install 到非运行槽
+ha os info | grep version_pending
+reboot
+```
+
+也可以完全绕过 Supervisor 手工装（离线、修砖时用）：
 
 ```bash
 BASE=https://github.com/spt11cn/haos/releases/latest/download
@@ -94,18 +167,22 @@ reboot
 
 ## 当前状态
 
-链路已于 2026-12-11 跑通（run `48811069330`，1 分 07 秒）：
+链路 2026-12-11 首次跑通（run `48811069330`，1 分 07 秒）。
+2026-12-12 设备完成首次**原生 OTA**：Supervisor 自己从本仓 Release 下载 18.7、
+`rauc install` 进非运行槽，重启换槽成功。
 
 | 项 | 值 |
 |---|---|
-| 首个发布 | `18.5.rc1-wg.3` |
-| 上游 | `18.5.rc1`（自动选中） |
+| 线上版本 | `18.7`（`os-version.txt`） |
+| 上游 | `18.6` / `18.7`（自动选中，纯数字） |
 | 解出 rootfs | 8612 条目 / 563 MB |
 | overlay 校验 | **PASS**（193/193） |
 | keyring | 官方 4 张 → 最终 6 张 |
-| system.img | 263,753,728 B（251 MiB，余量 4 MiB） |
-| raucb | 210,077,274 B（200 MiB） |
+| system.img | 251 MiB（上限 256 MiB，余量 4 MiB） |
+| raucb | 约 200 MiB |
 | 验签 | `Verified detached signature by 'O = SPT Self, CN = SPT HAOS Development'` |
+| 设备 `.86` | boot A = 18.7（good），B = 18.6（good） |
+| Supervisor | `ghcr.io/spt11cn/aarch64-hassio-supervisor:latest` = 2026.12.2，`version_latest` 同值 |
 
 产物与设备在跑的 final21 **内容一致**（同样 8612 条目、同样 193 条增量、同样 251 MiB 量级），
 但字节数差 57,344 B —— CI 用 erofs-utils 1.7.1，NAS 上是 1.8.x，压缩器版本不同所致，
@@ -140,8 +217,10 @@ tar -cJf overlay-18.5.tar.xz \
 - **自研二进制没有重新编译**。它们动态链接 aarch64 glibc，向上兼容没问题；
   但若上游换了 glibc 主版本，需要重编（waxgourd-assistant、wacd、webhookd、
   websocketd、ha-port-follow、doh-client、container-hooks-runtime）。
-- **A 槽仍是 18.5 时代的 final20**，keyring 里没有自签 CA，滚回 A 之后就装不了新包。
-  用本仓库的包刷一次 A 槽即可解除（装到 A、重启从 A 起、Supervisor mark-good）。
+- **两个槽现在都是本仓的包**（A=18.7、B=18.6），keyring 都含自签 CA，随便从哪槽起都能继续装新包。
+- **别为了「干净」去点官方 18.4**。官方对 generic-aarch64 的 stable 长期停在 18.4，
+  接管前那个 18.4 按钮是唯一能一键抹掉定制化的操作（会装回官方原版，wacd/doh/wgha-utils 全没）。
+  接管后按钮只会指到我们的 Release，但**滚回旧槽到 18.5 时代镜像时又会看到 18.4**。
 
 ## 踩过的坑（都已在代码里修掉，别改回去）
 
@@ -154,4 +233,7 @@ tar -cJf overlay-18.5.tar.xz \
 | `rauc info` 在受限环境验签失败 | `unable to find mounted device for bundle` | 改 `rauc extract --trust-environment --keyring=ca.crt` |
 | `mkfs.erofs --version` | `unrecognized option` | 用 `dpkg-query -W -f='${Version}' erofs-utils` |
 | overlay 目录带 default ACL | `0700` 被抬成 `0755` | 解包后按 manifest 精确 `chmod` 归位 |
+| `version.home-assistant.io` 写死两份 | 只改 `URL_HASSIO_VERSION` 会漏掉启动脚本的回退读取，镜像缺失时又回官方 | `build.sh` 5b 段两处都换 |
+| os-release 只改 `VERSION_ID` | `ha os info` 仍显示旧版本、卡片一直「有更新」 | `CPE_NAME` + `PRETTY_NAME` 一起改，改完硬校验 |
+| 在 x86 runner 上 `docker pull` arm64 镜像 | 拉到 amd64 变体 / `exec format error` | `--platform linux/arm64`；派生只用 `COPY`，不在镜像里 `RUN` |
 
