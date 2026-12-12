@@ -128,15 +128,31 @@ else
 fi
 grep -m1 '^SUPERVISOR_IMAGE=' "$LAUNCHER" | sed 's/^/    /'
 
-# 版本号对齐：os-release 与 manifest 用同一个数字版本，Supervisor 才能
-# 正确算出「当前 < 最新」并显示原生升级卡片。
+# 启动脚本在镜像缺失时会去官方 stable.json 取 Supervisor 版本号，再去我们的
+# registry 拉同名 tag —— 官方一升级 tag 就不存在了，会卡死在这个环节。
+# 一并改成指向我们的版本源。
+META_URL=${META_URL:-https://spt11cn.github.io/haos-meta/stable.json}
+if grep -q 'https://version.home-assistant.io/stable.json' "$LAUNCHER"; then
+    sed -i "s|https://version.home-assistant.io/stable.json|${META_URL}|g" "$LAUNCHER"
+    log "launcher 版本源 → $META_URL"
+fi
+grep -qF "$META_URL" "$LAUNCHER" || die "launcher 没能指向我们的版本源"
+
+# 版本号对齐：Supervisor 判断「当前版本」读的不是 VERSION_ID，而是
+# os-release 里的 CPE_NAME（cpe:2.3:o:home-assistant:haos:<版本>:...）。
+# 只改 VERSION_ID 会让它在 18.5.rc1 上原地不动、永远提示有更新。
 OSREL="$WORK/rootfs/etc/os-release"
 CUR=$(sed -n 's/^VERSION="\([^"]*\)"$/\1/p' "$OSREL" | head -1)
 OSNAME=$(printf '%s' "$CUR" | sed -n 's/^[^ ]* (\(.*\))$/\1/p')
 [ -n "$OSNAME" ] || OSNAME="Generic aarch64"
-sed -i -E "s|^VERSION=.*|VERSION=\"${VER} (${OSNAME})\"|; s|^VERSION_ID=.*|VERSION_ID=${VER}|" "$OSREL"
+sed -i -E "s|^VERSION=.*|VERSION=\"${VER} (${OSNAME})\"|;
+           s|^VERSION_ID=.*|VERSION_ID=${VER}|;
+           s|^PRETTY_NAME=.*|PRETTY_NAME=\"Home Assistant OS ${VER}\"|;
+           s|^(CPE_NAME=cpe:2\.3:o:home-assistant:haos:)[^:]+:|\1${VER}:|" "$OSREL"
 log "os-release → $VER ($OSNAME)"
-grep -E '^(VERSION|VERSION_ID)=' "$OSREL" | sed 's/^/    /'
+grep -E '^(VERSION|VERSION_ID|PRETTY_NAME|CPE_NAME)=' "$OSREL" | sed 's/^/    /'
+grep -q "^CPE_NAME=cpe:2.3:o:home-assistant:haos:${VER}:" "$OSREL" \
+    || die "CPE_NAME 没改成 $VER，Supervisor 会判断错版本"
 
 # ── 6. 版本标记（设备据此判断是否需要升级）──
 printf '%s\n' "$VER" > "$WORK/rootfs/etc/wg-version"
