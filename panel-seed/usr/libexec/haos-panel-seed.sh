@@ -56,10 +56,66 @@ put www/supervisor-entry.js
 put custom_components/sup_app_patch/__init__.py
 put custom_components/sup_app_patch/manifest.json
 
-# configuration.yaml 里没有 sup_app_patch: 就补一行（幂等，不重写整文件）
+# configuration.yaml 里的面板段。
+# 从官方盘升级上来的设备，/config 已存在且只含 `default_config:`（Supervisor 生成的
+# 官方默认），不会走上面「铺整份」的分支 —— 只补 custom_component 是不够的，
+# 侧边栏仍然没有入口，所以这里按需补 panel_custom 项。
 C="$H/configuration.yaml"
+if [ -f "$C" ]; then
+    if ! grep -q 'url_path:[[:space:]]*supervisor' "$C" 2>/dev/null; then
+        if grep -q '^panel_custom:[[:space:]]*$' "$C" 2>/dev/null; then
+            # 已有 panel_custom（标准「空值 + 列表」形式）：把 supervisor 项插到
+            # 列表开头。不能 append —— panel_custom 后面通常还有别的顶层键
+            # （如 sup_app_patch:），append 会落到文件末尾，YAML 结构就坏了。
+            if awk '
+                { print }
+                /^panel_custom:[[:space:]]*$/ && done == 0 {
+                    print "  - name: supervisor-entry"
+                    print "    url_path: supervisor"
+                    print "    sidebar_title: Supervisor"
+                    print "    sidebar_icon: mdi:home-assistant"
+                    print "    module_url: /local/supervisor-entry.js"
+                    print "    require_admin: true"
+                    done = 1
+                }
+            ' "$C" > "$C.tmp" 2>/dev/null && mv "$C.tmp" "$C" 2>/dev/null; then
+                n=$((n + 1))
+            fi
+        elif grep -q '^panel_custom:' "$C" 2>/dev/null; then
+            log "panel_custom 不是标准形式，跳过自动追加（需手工加 supervisor 项）"
+        else
+            cat >> "$C" 2>/dev/null <<'YAML'
+
+panel_custom:
+  # 官方 Supervisor 自带前端，iframe 嵌 entrypoint（靠 sup_app_patch 放行）
+  - name: hassio-main
+    url_path: hassio
+    sidebar_icon: mdi:home-assistant
+    module_url: /api/hassio/app/entrypoint.js
+    embed_iframe: true
+    trust_external_script: false
+    require_admin: true
+
+  # 侧边栏上唯一可见的入口，一跳就落在 /hassio/system
+  - name: supervisor-entry
+    url_path: supervisor
+    sidebar_title: Supervisor
+    sidebar_icon: mdi:home-assistant
+    module_url: /local/supervisor-entry.js
+    require_admin: true
+YAML
+            n=$((n + 1))
+        fi
+    fi
+fi
+
+# configuration.yaml 里没有 sup_app_patch: 就补一行（幂等，不重写整文件）
 if [ -f "$C" ] && ! grep -q '^sup_app_patch:' "$C" 2>/dev/null; then
-    if printf '\nsup_app_patch:\n' >> "$C" 2>/dev/null; then
+    if cat >> "$C" 2>/dev/null <<'YAML'
+
+sup_app_patch:
+YAML
+    then
         n=$((n + 1))
     fi
 fi
