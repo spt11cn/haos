@@ -1,0 +1,118 @@
+name: build-supervisor
+
+# 把官方 Supervisor 镜像派生成我们自己的：只改一个常量
+#   supervisor/const.py: URL_HASSIO_VERSION  -> 我们的版本源
+# 这样 HA 里的「设置 → 更新 → Home Assistant OS」就会指向我们发布的包。
+#
+# 不在镜像里执行任何命令（aarch64 镜像在 x86 runner 上跑不起来），
+# 用 create + cp 改文件 + commit 的方式，不需要 qemu。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "官方 Supervisor 版本（留空=自动取官方 stable.json）"
+        required: false
+        default: ""
+  schedule:
+    - cron: "7 4 * * 1"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/spt11cn/aarch64-hassio-supervisor
+  META_URL: https://spt11cn.github.io/haos-meta/stable.json
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 决定版本
+        id: v
+        env:
+          INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VER="${INPUT:-}"
+          if [ -z "$VER" ]; then
+            VER=$(curl -fsSL https://version.home-assistant.io/stable.json | jq -r '.supervisor')
+          fi
+          case "$VER" in
+            ""|null) echo "取不到版本号" >&2; exit 1 ;;
+          esac
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "上游 Supervisor 版本: $VER"
+
+      - name: 登录 ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 派生镜像（改常量）
+        env:
+          VER: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          SRC="ghcr.io/home-assistant/aarch64-hassio-supervisor:${VER}"
+          echo "=== 拉上游 $SRC ==="
+          docker pull "$SRC"
+
+          echo "=== create + 取出 const.py ==="
+          CID=$(docker create --entrypoint /bin/true "$SRC")
+          docker cp "$CID:/usr/src/supervisor/supervisor/const.py" /tmp/const.py
+          echo "--- 改前 ---"
+          grep -n 'URL_HASSIO_VERSION' /tmp/const.py
+
+          python3 scripts/patch-supervisor.py /tmp/const.py
+
+          echo "--- 改后 ---"
+          grep -n 'URL_HASSIO_VERSION' /tmp/const.py
+          grep -qF "$META_URL" /tmp/const.py || { echo "补丁没生效" >&2; exit 1; }
+
+          echo "=== 写回并提交成镜像 ==="
+          docker cp /tmp/const.py "$CID:/usr/src/supervisor/supervisor/const.py"
+          docker commit "$CID" "${IMAGE}:${VER}"
+          docker tag "${IMAGE}:${VER}" "${IMAGE}:latest"
+          docker rm "$CID" >/dev/null
+
+          echo "=== 复核（从新镜像里再取一次）==="
+          CID2=$(docker create --entrypoint /bin/true "${IMAGE}:${VER}")
+          docker cp "$CID2:/usr/src/supervisor/supervisor/const.py" /tmp/check.py
+          docker rm "$CID2" >/dev/null
+          grep -n 'URL_HASSIO_VERSION' /tmp/check.py
+          grep -qF "$META_URL" /tmp/check.py || { echo "复核失败：镜像里的常量不对" >&2; exit 1; }
+          python3 -c "compile(open('/tmp/check.py',encoding='utf-8').read(),'const.py','exec');print('镜像内 const.py 语法 OK')"
+
+          echo "=== 推送 ==="
+          docker push "${IMAGE}:${VER}"
+          docker push "${IMAGE}:latest"
+
+      - name: 把包设为公开
+        continue-on-error: true
+        run: |
+          echo "尝试把 container package 设为 public（失败也不影响构建）"
+          curl -s -X PATCH \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/user/packages/container/aarch64-hassio-supervisor" \
+            -d '{"visibility":"public"}' | head -c 300; echo
+
+      - name: 汇总
+        env:
+          VER: ${{ steps.v.outputs.version }}
+        run: |
+          {
+            echo "## Supervisor 派生镜像"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 上游 | \`aarch64-hassio-supervisor:${VER}\` |"
+            echo "| 产物 | \`${{ env.IMAGE }}:${VER}\` 与 \`:latest\` |"
+            echo "| 改动 | \`URL_HASSIO_VERSION\` → \`${{ env.META_URL }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
