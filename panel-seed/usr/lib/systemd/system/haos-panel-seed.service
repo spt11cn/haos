@@ -3,9 +3,10 @@ Description=Seed legacy Supervisor panel (sup_app_patch) into /config
 Documentation=https://github.com/spt11cn/haos
 # 必须早于 Supervisor：Supervisor 起来后如果没看到 /config，就会生成官方默认
 # configuration.yaml（不含 panel_custom / sup_app_patch），这一轮种子就白跑了。
-After=haos-data.service haos-overlay.service
+# 只排顺序、不用 Wants 主动拉起 haos-data.service（那是首次数据分区迁移用的，
+# 平时 inactive，被拉起只会多做一次无谓检查）。
+After=haos-data.service haos-overlay.service mnt-data.mount
 Before=haos-supervisor.service
-Wants=haos-data.service
 RequiresMountsFor=/mnt/data
 ConditionPathExists=/usr/share/haos-panel/configuration.yaml
 
