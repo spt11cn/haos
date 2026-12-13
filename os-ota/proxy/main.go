@@ -15,6 +15,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"flag"
 	"io"
@@ -221,6 +222,66 @@ func guardSetAll(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// ── 面板前端 chunk 补丁 ──
+//
+// 冬瓜面板把「启动状态」那排服务灯的名字写死在懒加载 chunk 里：
+//
+//	["supervisor","cli","dns","audio","observer","multicast","core"]
+//
+// multicast 插件官方 2026.12 起新装系统不再安装，这个槽位永远查不到、前端永远转圈。
+// 这里把数组里的 multicast 去掉。chunk 文件名随面板版本变，所以按内容命中，不按路径。
+
+const (
+	panelSlotOld = `["supervisor","cli","dns","audio","observer","multicast","core"]`
+	panelSlotNew = `["supervisor","cli","dns","audio","observer","core"]`
+)
+
+var patchLogOnce sync.Map // path -> struct{}，同一个 chunk 只记一次日志
+
+// patchPanelJS 取上游的 .js 资源并打补丁。
+// ok=false 表示没命中或上游异常，调用方原样反代。
+func patchPanelJS(path, rawQuery string) ([]byte, bool) {
+	target := path
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(*upstream, "/")+target, nil)
+	if err != nil {
+		return nil, false
+	}
+	// 要明文，方便直接做字符串替换
+	req.Header.Set("Accept-Encoding", "identity")
+
+	c := &http.Client{Timeout: 30 * time.Second}
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+
+	var reader io.Reader = io.LimitReader(resp.Body, 32<<20)
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		zr, gerr := gzip.NewReader(reader)
+		if gerr != nil {
+			return nil, false
+		}
+		defer zr.Close()
+		reader = io.LimitReader(zr, 32<<20)
+	}
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, false
+	}
+	if !bytes.Contains(body, []byte(panelSlotOld)) {
+		return nil, false
+	}
+	out := bytes.ReplaceAll(body, []byte(panelSlotOld), []byte(panelSlotNew))
+	if _, seen := patchLogOnce.LoadOrStore(path, struct{}{}); !seen {
+		say("面板 chunk 补丁生效 %s（%d → %d 字节，已去掉 multicast 槽位）", path, len(body), len(out))
+	}
+	return out, true
+}
+
 func main() {
 	flag.Parse()
 	if f, err := os.OpenFile(*logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
@@ -332,7 +393,104 @@ func main() {
 		writeOK(w, true)
 	})
 
-	mux.Handle("/", rp)
+	// 去掉 multicast 槽位。
+	//
+	// 官方 2026-11-17 公告弃用 multicast 插件：Supervisor 2026.10 加了 enabled 开关，
+	// 2026.12 起新安装不再装它，后续版本直接移除。我们镜像的 Supervisor 就是 2026.12，
+	// 干净盘首启属于「新安装」，所以这个容器压根不存在。
+	//
+	// 但 wacd 仍然固定返回 supervisor/cli/dns/audio/observer/multicast/core 七个槽位，
+	// 查不到时给空值；前端对「查不到」没有分支，只会一直转圈。
+	//
+	// 注意：前端「启动状态」那一排灯读的是 /v1/status/image（固定 7 类，含 core），
+	// 不是 /v1/status/container（那是实际容器名，新版叫 homeassistant 而不是 core）。
+	// 两个接口都过滤掉 multicast 这个 key。
+	//
+	// 只动 GET；上游失败、JSON 结构不对、key 本来就不存在 —— 一律原样反代，
+	// 绝不把面板搞坏。
+	stripMulticast := func(path string) ([]byte, bool) {
+		// /v1/status/image 要遍历 docker 镜像，实测冷启动时能跑几十秒，
+		// upstreamGet 的 5 秒超时会把它打回「原样反代」，等于没过滤。
+		// 这里单独给 60 秒。
+		c := &http.Client{Timeout: 60 * time.Second}
+		req, err := http.NewRequest(http.MethodGet, strings.TrimRight(*upstream, "/")+path, nil)
+		if err != nil {
+			return nil, false
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			return nil, false
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if err != nil {
+			return nil, false
+		}
+		var m map[string]any
+		if json.Unmarshal(body, &m) != nil {
+			return nil, false
+		}
+		outer, _ := m["data"].(map[string]any)
+		inner, _ := outer["data"].(map[string]any)
+		if inner == nil {
+			return nil, false
+		}
+		if _, has := inner["multicast"]; !has {
+			return nil, false
+		}
+		delete(inner, "multicast")
+		out, err := json.Marshal(m)
+		if err != nil {
+			return nil, false
+		}
+		return out, true
+	}
+
+	handleStrip := func(base string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				rp.ServeHTTP(w, r)
+				return
+			}
+			path := base
+			if r.URL.RawQuery != "" {
+				path += "?" + r.URL.RawQuery
+			}
+			out, ok := stripMulticast(path)
+			if !ok {
+				rp.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write(out)
+		}
+	}
+
+	mux.HandleFunc("/v1/status/container", handleStrip("/v1/status/container"))
+	mux.HandleFunc("/v1/status/image", handleStrip("/v1/status/image"))
+
+	// 前端「启动状态」那一排服务灯是写死的数组，在懒加载 chunk 里（主 JS 搜不到
+	// multicast 字样）：
+	//
+	//	["supervisor","cli","dns","audio","observer","multicast","core"]
+	//
+	// 每个名字再去 /v1/status/image 查一次。所以只过滤接口不够——名字还在数组里，
+	// 灯就还在（查不到就一直转圈）。这里把数组里的 multicast 去掉。
+	//
+	// chunk 文件名会随面板版本变，所以不按路径匹配，而是对任何 .js 资源做
+	// 「内容命中才改」的替换；没命中就原样反代，绝不影响其它脚本。
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, ".js") {
+			if out, ok := patchPanelJS(r.URL.Path, r.URL.RawQuery); ok {
+				w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+				// 改了内容就不能让浏览器拿旧缓存
+				w.Header().Set("Cache-Control", "no-store, must-revalidate")
+				_, _ = w.Write(out)
+				return
+			}
+		}
+		rp.ServeHTTP(w, r)
+	}))
 
 	srv := &http.Server{
 		Addr:              *listenAddr,
