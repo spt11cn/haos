@@ -60,15 +60,17 @@ put custom_components/sup_app_patch/manifest.json
 # 18.4.8 起这个组件多做了「showAdvanced」修复：官方 2026.6 删掉了个人资料里的
 # 高级模式开关，而 Supervisor 面板的「日志提供方」下拉还在按它判断，所以下拉
 # 从所有新装 2026.12 上消失了。18.4.11 又修了事件循环里的阻塞 listdir 和
-# 「等 Core 启动超时」的假告警（ADV_FLAG_VERSION 1 → 2）。
-# 判据是文件里的 ADV_FLAG_VERSION 数字：和镜像里的不一致就整份换掉
-# （这是我们自己的组件，用户不会手改）。
+# 「等 Core 启动超时」的假告警（ADV_FLAG_VERSION 1 → 2），18.4.12 再修
+# STARTED 回调线程告警与重复注销的报错（2 → 3）。
+# 判据是文件里的 ADV_FLAG_VERSION 数字：镜像里的比现有的大就整份换掉
+# （这是我们自己的组件，用户不会手改）。只升不降 —— 设备上被手工修过的
+# 版本号更大时不会被旧镜像覆盖回去。
 SEED_COMP="$SEED/custom_components/sup_app_patch/__init__.py"
 LIVE_COMP="$H/custom_components/sup_app_patch/__init__.py"
 if [ -f "$SEED_COMP" ] && [ -f "$LIVE_COMP" ]; then
     SEED_VER=$(sed -n 's/^ADV_FLAG_VERSION = \([0-9][0-9]*\).*/\1/p' "$SEED_COMP" 2>/dev/null)
     LIVE_VER=$(sed -n 's/^ADV_FLAG_VERSION = \([0-9][0-9]*\).*/\1/p' "$LIVE_COMP" 2>/dev/null)
-    if [ -n "$SEED_VER" ] && [ "$SEED_VER" != "$LIVE_VER" ]; then
+    if [ -n "$SEED_VER" ] && { [ -z "$LIVE_VER" ] || [ "$SEED_VER" -gt "$LIVE_VER" ]; }; then
         if cp "$SEED_COMP" "$LIVE_COMP" 2>/dev/null; then
             chmod 644 "$LIVE_COMP" 2>/dev/null || true
             n=$((n + 1))

@@ -61,7 +61,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.typing import ConfigType
 
-ADV_FLAG_VERSION = 2  # 种子里判断"要不要覆盖旧版 __init__.py"的标记，别删（改代码就 +1）
+ADV_FLAG_VERSION = 3  # 种子里判断"要不要覆盖旧版 __init__.py"的标记，别删（改代码就 +1）
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -185,25 +185,29 @@ def _schedule_advanced_fix(hass: HomeAssistant) -> None:
 
     竞态处理：注册监听之后再看一次 hass.is_running —— 如果 STARTED 已经
     播放完（或刚好在我们注册前播放），监听不会再触发，此时直接执行。
+
+    注意：单次监听器被触发后由 Core 自行注销，所以这里绝不能再调 unsub()
+    ——那会打出 "Unable to remove unknown job listener"。重复触发由 done
+    标记挡住（两条路径都可能在，第二次直接返回）。
     """
-    state: dict[str, object] = {"done": False, "unsub": None}
+    done = False
 
     async def _run() -> None:
-        if state["done"]:
+        nonlocal done
+        if done:
             return
-        state["done"] = True
-        unsub = state.get("unsub")
-        if callable(unsub):
-            unsub()
+        done = True
         await _async_enable_advanced_mode(hass)
 
     def _on_started(_event: object = None) -> None:
-        hass.async_create_task(_run())
+        # 事件总线的回调未必跑在事件循环线程上（Core 2026.12 会直接抛
+        # "calls hass.async_create_task from a thread other than the event
+        # loop"）。call_soon_threadsafe 是 asyncio 自身的线程安全入口，
+        # 协程对象只被创建、真正的执行一定回到 loop 里。
+        hass.loop.call_soon_threadsafe(hass.async_create_task, _run())
 
-    state["unsub"] = hass.bus.async_listen_once(
-        EVENT_HOMEASSISTANT_STARTED, _on_started
-    )
-    if hass.is_running:
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
+    if hass.is_running:  # 本函数总在 async_setup 里调用，直接建任务即可
         hass.async_create_task(_run())
 
 
