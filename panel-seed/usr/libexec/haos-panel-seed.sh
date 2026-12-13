@@ -59,16 +59,20 @@ put custom_components/sup_app_patch/manifest.json
 # ── sup_app_patch 内容升级（老设备上文件已存在，put 不会覆盖）──
 # 18.4.8 起这个组件多做了「showAdvanced」修复：官方 2026.6 删掉了个人资料里的
 # 高级模式开关，而 Supervisor 面板的「日志提供方」下拉还在按它判断，所以下拉
-# 从所有新装 2026.12 上消失了。判据是文件里的 ADV_FLAG_VERSION 标记：
-# 没有就整份换成镜像里的新版（这是我们自己的组件，用户不会手改）。
+# 从所有新装 2026.12 上消失了。18.4.11 又修了事件循环里的阻塞 listdir 和
+# 「等 Core 启动超时」的假告警（ADV_FLAG_VERSION 1 → 2）。
+# 判据是文件里的 ADV_FLAG_VERSION 数字：和镜像里的不一致就整份换掉
+# （这是我们自己的组件，用户不会手改）。
 SEED_COMP="$SEED/custom_components/sup_app_patch/__init__.py"
 LIVE_COMP="$H/custom_components/sup_app_patch/__init__.py"
 if [ -f "$SEED_COMP" ] && [ -f "$LIVE_COMP" ]; then
-    if ! grep -q '^ADV_FLAG_VERSION' "$LIVE_COMP" 2>/dev/null; then
+    SEED_VER=$(sed -n 's/^ADV_FLAG_VERSION = \([0-9][0-9]*\).*/\1/p' "$SEED_COMP" 2>/dev/null)
+    LIVE_VER=$(sed -n 's/^ADV_FLAG_VERSION = \([0-9][0-9]*\).*/\1/p' "$LIVE_COMP" 2>/dev/null)
+    if [ -n "$SEED_VER" ] && [ "$SEED_VER" != "$LIVE_VER" ]; then
         if cp "$SEED_COMP" "$LIVE_COMP" 2>/dev/null; then
             chmod 644 "$LIVE_COMP" 2>/dev/null || true
             n=$((n + 1))
-            log "sup_app_patch 升级：补上 showAdvanced（日志提供方下拉）"
+            log "sup_app_patch 升级：ADV_FLAG_VERSION ${LIVE_VER:-无} -> $SEED_VER"
         else
             log "警告: sup_app_patch 升级失败，日志提供方下拉仍会缺失"
         fi

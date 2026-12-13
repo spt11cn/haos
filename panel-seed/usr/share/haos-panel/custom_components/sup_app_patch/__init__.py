@@ -52,7 +52,6 @@ hass.userData 的内容就是 `frontend/set_user_data` 里 key 为 "core" 的那
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import re
@@ -62,7 +61,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.typing import ConfigType
 
-ADV_FLAG_VERSION = 1  # 种子里判断"要不要覆盖旧版 __init__.py"的标记，别删
+ADV_FLAG_VERSION = 2  # 种子里判断"要不要覆盖旧版 __init__.py"的标记，别删（改代码就 +1）
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,9 +82,8 @@ NO_AUTH_PATTERN = re.compile(
 # do over the `supervisor/api` WebSocket is allowed here as well.
 ADMIN_PATTERN = re.compile(r".*")
 
-# 补丁 2 的开关与等待上限（Core 还没 STARTED 时等它，最多 30 秒）
+# 补丁 2 的关闭开关
 ADV_SKIP_FILE = "/mnt/data/sup_app_patch.no_advanced"
-ADV_START_TIMEOUT = 30
 
 
 def _patch_hassio_allowlist() -> None:
@@ -125,7 +123,12 @@ async def _async_user_ids(hass: HomeAssistant) -> list[str]:
         _LOGGER.debug("读用户列表失败，退回 storage 文件名", exc_info=True)
     try:
         prefix = "frontend.user_data_"
-        for name in os.listdir(hass.config.path(".storage")):
+        # 必须走 executor：listdir 是阻塞调用，直接在事件循环里跑会被 Core
+        # 记成 "Detected blocking call to listdir" 并在严格模式下报警告。
+        names = await hass.async_add_executor_job(
+            os.listdir, hass.config.path(".storage")
+        )
+        for name in names:
             if name.startswith(prefix):
                 ids.add(name[len(prefix) :])
     except Exception:  # noqa: BLE001
@@ -135,7 +138,7 @@ async def _async_user_ids(hass: HomeAssistant) -> list[str]:
 
 async def _async_enable_advanced_mode(hass: HomeAssistant) -> None:
     """把每个账号 userData 里的 showAdvanced 补成 true（已经是 true 就不动）。"""
-    if os.path.exists(ADV_SKIP_FILE):
+    if await hass.async_add_executor_job(os.path.exists, ADV_SKIP_FILE):
         _LOGGER.info("showAdvanced 修复已关闭（%s 存在）", ADV_SKIP_FILE)
         return
 
@@ -174,23 +177,34 @@ async def _async_enable_advanced_mode(hass: HomeAssistant) -> None:
 
 
 def _schedule_advanced_fix(hass: HomeAssistant) -> None:
-    """等 Core 起来之后再做，避免和各集成抢 frontend storage。"""
+    """等 Core 完全启动之后再改 frontend storage。
+
+    以前这里是「最多等 30 秒」的 wait_for，慢机（rk3566 + 152 个集成）启动
+    常常超时就打出 "等 Core 启动超时" 的警告，然后仍然在 Core 还没起来的
+    情况下抢写 storage。现在改成纯事件驱动：只听 STARTED，不设超时。
+
+    竞态处理：注册监听之后再看一次 hass.is_running —— 如果 STARTED 已经
+    播放完（或刚好在我们注册前播放），监听不会再触发，此时直接执行。
+    """
+    state: dict[str, object] = {"done": False, "unsub": None}
 
     async def _run() -> None:
-        if not hass.is_running:
-            started = hass.loop.create_future()
-            unsub = hass.bus.async_listen_once(
-                EVENT_HOMEASSISTANT_STARTED, lambda _event: started.set_result(None)
-            )
-            try:
-                await asyncio.wait_for(started, ADV_START_TIMEOUT)
-            except asyncio.TimeoutError:
-                _LOGGER.warning("等 Core 启动超时，仍尝试修复 showAdvanced")
-            finally:
-                unsub()
+        if state["done"]:
+            return
+        state["done"] = True
+        unsub = state.get("unsub")
+        if callable(unsub):
+            unsub()
         await _async_enable_advanced_mode(hass)
 
-    hass.async_create_task(_run())
+    def _on_started(_event: object = None) -> None:
+        hass.async_create_task(_run())
+
+    state["unsub"] = hass.bus.async_listen_once(
+        EVENT_HOMEASSISTANT_STARTED, _on_started
+    )
+    if hass.is_running:
+        hass.async_create_task(_run())
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
