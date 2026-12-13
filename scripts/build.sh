@@ -380,7 +380,7 @@ sa, sb = int(os.environ['SA']), int(os.environ['SB'])
 print(f"    模块 {a} -> {b} 个 .ko，{sa/1048576:.1f} -> {sb/1048576:.1f} MiB，悬空依赖 0")
 PY
     # 断言本机板型必需的驱动还在（rockchip 显示、板载网口、virtio）
-    for f in drivers/gpu/drm/rockchip/drm-rockchip.ko \
+    for f in drivers/gpu/drm/rockchip/rockchipdrm.ko \
              drivers/net/ethernet/stmicro/stmmac/stmmac.ko \
              drivers/net/ethernet/stmicro/stmmac/dwmac-rk.ko; do
         [ -f "$KROOT/kernel/$f" ] || die "精简误删了必需模块 $f"
