@@ -115,6 +115,80 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	json.NewEncoder(w).Encode(map[string]any{"status": code, "message": msg, "data": map[string]any{}})
 }
 
+// ── 初始化状态兜底 ──
+//
+// 现象：8124 工作台「状态监控」永远停在「正在初始化系统，预计需要 20 分钟...」，
+// 但底部 supervisor/cli/dns/audio/observer/multicast/core 七个服务全绿，系统早就跑完了。
+//
+// 根因：wacd 把初始化进度写在 /var/run/store/setup.store（tmpfs），由它自己的
+// 「默认预装」流程（definst）创建。我们的镜像走官方 HAOS 底座，不带冬瓜的预装流程
+// （wgmate.state 里 integrate/addons 都是 false），所以这个文件从来没被创建过，于是：
+//
+//	GET /v1/os/stagedetail → {"data":null,"err":"open /var/run/store/setup.store: ..."}
+//	GET /v1/status/setup   → {"skip":"","value":""}     ← 连 process 字段都没有
+//	GET /v1/os/init        → false
+//
+// 前端（工作台 chunk index-8a2e6c71.js）只认 status.process 判断阶段：
+// 值是 app / ha_finish 才算完成，否则横幅常驻并每 2 秒轮询。
+//
+// 修法：只在 stagedetail 明确报 setup.store 不存在时，才把 init 补成 true、
+// 把 status/setup 补成完成态（数值照抄冬瓜原厂同版本的响应）。真初始化时
+// 文件存在，这里一律不介入，不影响正常流程。
+
+// doneSetup 是冬瓜原厂「初始化已完成」时 /v1/status/setup 的真实字段值。
+// 注意 load_addons 是 off：我们本来就没装冬瓜的默认加载项。
+func doneSetup(skip string) map[string]any {
+	return map[string]any{
+		"addons":      "",
+		"app":         "",
+		"integration": "",
+		"process":     "ha_finish",
+		"setup":       "",
+		"ready":       "on",
+		"check":       "on",
+		"load_addons": "off",
+		"ha_start":    "on",
+		"ha_finish":   "on",
+		"skip":        skip,
+	}
+}
+
+var upstreamClient = &http.Client{Timeout: 5 * time.Second}
+
+func upstreamGet(path string) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(*upstream, "/")+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := upstreamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+}
+
+var (
+	missMu     sync.Mutex
+	missValue  bool
+	missExpire time.Time
+	compatOnce sync.Once
+)
+
+// setupStoreMissing 报告 wacd 是否压根没生成 setup.store（= 我们 overlay 的场景）。
+// 结果缓存 30 秒：前端会每 2 秒轮询，不能每次都多打一次上游。
+func setupStoreMissing() bool {
+	missMu.Lock()
+	defer missMu.Unlock()
+	if time.Now().Before(missExpire) {
+		return missValue
+	}
+	body, err := upstreamGet("/v1/os/stagedetail")
+	missValue = err == nil && strings.Contains(string(body), "setup.store")
+	missExpire = time.Now().Add(30 * time.Second)
+	return missValue
+}
+
 // guardSetAll 拦住 /v1/permission/set-all 的空请求体。
 //
 // wacd 的这个接口不校验缺失字段：body 为 `{}` / 空 / null 时，它把 42 条菜单权限
@@ -197,6 +271,65 @@ func main() {
 			return
 		}
 		rp.ServeHTTP(w, r)
+	})
+
+	// 初始化状态兜底：setup.store 从未生成时（我们 overlay 的固有情况），
+	// 前端会误判「正在初始化」，横幅常驻。只在上游确实缺文件时才补。
+	mux.HandleFunc("/v1/status/setup", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !setupStoreMissing() {
+			rp.ServeHTTP(w, r)
+			return
+		}
+		skip := ""
+		if body, err := upstreamGet("/v1/status/setup"); err == nil {
+			var m struct {
+				Data struct {
+					Data map[string]any `json:"data"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(body, &m) == nil && m.Data.Data != nil {
+				if _, has := m.Data.Data["process"]; has {
+					rp.ServeHTTP(w, r) // 上游已给出真实阶段，不干预
+					return
+				}
+				if s, ok := m.Data.Data["skip"].(string); ok {
+					skip = s
+				}
+			}
+		}
+		compatOnce.Do(func() { say("setup.store 不存在（无预装流程）→ 补成完成态，停止「正在初始化」横幅") })
+		writeOK(w, doneSetup(skip))
+	})
+
+	// 进度详情弹窗的数据源，同样补成「安装流程结束」。
+	mux.HandleFunc("/v1/os/stagedetail", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !setupStoreMissing() {
+			rp.ServeHTTP(w, r)
+			return
+		}
+		writeOK(w, map[string]any{
+			"status": map[string]any{
+				"process": "app", "setup": "off", "ready": "on", "check": "on",
+				"load_addons": "off", "ha_start": "on", "ha_finish": "on",
+				"skip": "", "addons": "off", "app": "on", "integration": "off",
+			},
+			"upgrade": map[string]any{
+				"version":  map[string]any{"time": "", "from": "", "to": ""},
+				"begin":    "", "end": "", "run_time": 0, "error": "", "status": "none",
+			},
+			"integrations": map[string]any{"items": map[string]any{}, "status": map[string]any{"info": "end"}},
+			"addons":       map[string]any{"items": map[string]any{}, "status": map[string]any{"info": "end"}},
+		})
+	})
+
+	// init=false 会让前端切到「预装中」那套 4 步视图（我们根本不跑预装）。
+	// 只有在 setup.store 缺失这个畸形态下才补 true。
+	mux.HandleFunc("/v1/os/init", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !setupStoreMissing() {
+			rp.ServeHTTP(w, r)
+			return
+		}
+		writeOK(w, true)
 	})
 
 	mux.Handle("/", rp)
