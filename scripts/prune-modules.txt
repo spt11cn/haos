@@ -1,0 +1,80 @@
+# 精简内核模块：只保留本机板型（rk3566 / HAOS generic-aarch64）会用到的驱动。
+#
+# 路径相对于 /usr/lib/modules/<kver>/kernel/，可写目录（整棵删）或具体 .ko 或通配。
+# 判据（2026-12-13 实测）：
+#   - ext4 / vfat / overlay / squashfs / loop / virtio_* / usb-storage / xhci / nvme / usbhid
+#     全部是 built-in，不在这批 .ko 里，删这些不影响引导、根盘、网口、USB
+#   - 每个版本删完都会跑 depmod 重建索引，并断言没有悬空依赖
+#   - 想让镜像重新变回「通用 aarch64」，把本文件清空即可
+#
+# 收益（18.4.9 基线实测）：357 个 .ko / 32.63 MiB 文件 → system.img -10.30 MiB
+
+# ── 组 1：别的 SoC 平台（高通 / 联发科 / Tegra / 三星 / 瑞萨 / NXP / 全志 / TI / FSL）──
+drivers/clk/qcom
+drivers/phy/qualcomm
+drivers/soc/qcom
+drivers/rpmsg
+drivers/net/ipa
+sound/soc/qcom
+sound/soc/mediatek
+sound/soc/tegra
+sound/soc/fsl
+drivers/gpu/drm/msm
+drivers/gpu/drm/tegra
+drivers/gpu/drm/vc4
+drivers/gpu/drm/exynos
+drivers/gpu/drm/hisilicon
+drivers/gpu/drm/imagination
+drivers/gpu/drm/imx
+drivers/gpu/drm/lima
+drivers/gpu/drm/mediatek
+drivers/gpu/drm/meson
+drivers/gpu/drm/mxsfb
+drivers/gpu/drm/panfrost
+drivers/gpu/drm/panthor
+drivers/gpu/drm/pl111
+drivers/gpu/drm/renesas
+drivers/gpu/drm/sun4i
+drivers/gpu/drm/tidss
+drivers/gpu/drm/v3d
+drivers/media/platform/qcom
+drivers/media/platform/mediatek
+drivers/media/platform/renesas
+drivers/media/platform/samsung
+drivers/media/platform/nxp
+drivers/media/platform/chips-media
+drivers/media/platform/amphion
+drivers/media/platform/sunxi
+drivers/media/platform/ti
+
+# ── 组 2：桌面 / 服务器 GPU ──
+drivers/gpu/drm/nouveau
+
+# ── 组 3：服务器网卡 / 交换机芯片 ──
+drivers/net/ethernet/mellanox
+drivers/net/ethernet/broadcom/bnx2x
+drivers/net/ethernet/broadcom/bnx2.ko
+drivers/net/ethernet/amazon
+drivers/net/ethernet/mscc
+drivers/net/ethernet/qualcomm
+drivers/net/ethernet/atheros
+drivers/net/ethernet/ti
+drivers/net/dsa/ocelot
+
+# ── 组 4：SCSI 阵列卡 ──
+drivers/scsi/mpt3sas
+
+# ── 组 5：老式 USB 摄像头 / DVB 电视卡 ──
+drivers/media/usb/gspca
+drivers/media/dvb-frontends
+drivers/media/dvb-usb
+
+# ── 组 6：NAND 闪存文件系统 ──
+fs/ubifs
+
+# ── 组 7：上面删完后残留的异平台挂件（不删会留悬空依赖）──
+drivers/leds/rgb/leds-qcom-lpg.ko
+drivers/power/supply/qcom_battmgr.ko
+drivers/usb/typec/ucsi/ucsi_glink.ko
+drivers/remoteproc/qcom_*.ko
+drivers/remoteproc/mtk_*.ko

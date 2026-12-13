@@ -310,6 +310,86 @@ fi
 printf '%s\n' "$VER" > "$WORK/rootfs/etc/wg-version"
 chmod 644 "$WORK/rootfs/etc/wg-version"
 
+# ── 6b. 精简内核模块 ──
+# 官方 generic-aarch64 为了兼容所有 ARM 板子，镜像里塞了 1759 个 .ko（93.8 MiB），
+# 其中大半是别的 SoC 平台（高通/联发科/Tegra）和桌面/服务器硬件（nouveau、mlx5、
+# bnx2x、mpt3sas）的驱动，我们这台 rk3566 永远用不到。system.img 已经贴着 256 MiB
+# 槽位上限（余 1.4 MiB），所以按 scripts/prune-modules.txt 删掉一批，给后续改动留空间。
+#
+# 安全性：ext4/vfat/overlay/squashfs/loop/virtio_*/usb-storage/xhci/nvme/usbhid 都是
+# built-in（在 modules.builtin 里、不在 modules.dep 里），不在这批 .ko 中；删完必须
+# 重跑 depmod 重建 modules.dep/alias，并断言没有悬空依赖。
+PRUNE_LIST="$SELF/prune-modules.txt"
+if [ -s "$PRUNE_LIST" ]; then
+    KVER=$(ls -1 "$WORK/rootfs/usr/lib/modules" 2>/dev/null | head -1)
+    [ -n "$KVER" ] || die "rootfs 里没有 /usr/lib/modules/<kver>"
+    KROOT="$WORK/rootfs/usr/lib/modules/$KVER"
+    [ -d "$KROOT/kernel" ] || die "找不到 $KROOT/kernel"
+    N_KO_BEFORE=$(find "$KROOT/kernel" -name '*.ko' | wc -l)
+    SZ_KO_BEFORE=$(du -sb "$KROOT/kernel" | cut -f1)
+    N_DEL=0
+    while IFS= read -r p || [ -n "$p" ]; do
+        p=${p%%#*}
+        p=$(printf '%s' "$p" | tr -d '[:space:]')
+        [ -n "$p" ] || continue
+        case "$p" in
+            *'*'*)
+                for f in "$KROOT"/kernel/$p; do
+                    [ -e "$f" ] || continue
+                    rm -f "$f"; N_DEL=$((N_DEL + 1))
+                done
+                ;;
+            *)
+                if [ -e "$KROOT/kernel/$p" ]; then
+                    rm -rf "$KROOT/kernel/$p"; N_DEL=$((N_DEL + 1))
+                fi
+                ;;
+        esac
+    done < "$PRUNE_LIST"
+    N_KO_AFTER=$(find "$KROOT/kernel" -name '*.ko' | wc -l)
+    SZ_KO_AFTER=$(du -sb "$KROOT/kernel" | cut -f1)
+    [ "$N_KO_AFTER" -lt "$N_KO_BEFORE" ] \
+        || die "模块精简没生效（.ko $N_KO_BEFORE → $N_KO_AFTER），拒绝继续"
+    command -v depmod >/dev/null || die "缺 depmod（CI 里需要 apt install kmod）"
+    depmod -b "$WORK/rootfs/usr" "$KVER" || die "depmod 失败"
+    A="$N_KO_BEFORE" B="$N_KO_AFTER" SA="$SZ_KO_BEFORE" SB="$SZ_KO_AFTER" \
+    python3 - "$KROOT" <<'PY'
+import os, sys
+K = sys.argv[1]
+have = set()
+for root, _, files in os.walk(K):
+    for f in files:
+        if f.endswith('.ko'):
+            have.add(os.path.relpath(os.path.join(root, f), K))
+dangling = []
+for line in open(os.path.join(K, 'modules.dep')):
+    if ':' not in line:
+        continue
+    mod, deps = line.split(':', 1)
+    if mod.strip() not in have:
+        continue
+    for d in deps.split():
+        if d not in have:
+            dangling.append((mod.strip(), d))
+if dangling:
+    for m, d in dangling[:10]:
+        print(f"  悬空: {m} -> {d}", file=sys.stderr)
+    sys.exit(f"删除后仍有 {len(dangling)} 条悬空依赖")
+a, b = int(os.environ['A']), int(os.environ['B'])
+sa, sb = int(os.environ['SA']), int(os.environ['SB'])
+print(f"    模块 {a} -> {b} 个 .ko，{sa/1048576:.1f} -> {sb/1048576:.1f} MiB，悬空依赖 0")
+PY
+    # 断言本机板型必需的驱动还在（rockchip 显示、板载网口、virtio）
+    for f in drivers/gpu/drm/rockchip/drm-rockchip.ko \
+             drivers/net/ethernet/stmicro/stmmac/stmmac.ko \
+             drivers/net/ethernet/stmicro/stmmac/dwmac-rk.ko; do
+        [ -f "$KROOT/kernel/$f" ] || die "精简误删了必需模块 $f"
+    done
+    log "内核模块精简: $N_KO_BEFORE → $N_KO_AFTER 个 .ko（删了 $N_DEL 条路径）"
+else
+    log "没有 prune-modules.txt（或为空），跳过模块精简"
+fi
+
 # ── 7. 打 erofs ──
 log "mkfs.erofs -zlz4hc,8"
 mkdir -p "$WORK/stage"
