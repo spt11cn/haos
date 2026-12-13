@@ -56,6 +56,25 @@ put www/supervisor-entry.js
 put custom_components/sup_app_patch/__init__.py
 put custom_components/sup_app_patch/manifest.json
 
+# ── sup_app_patch 内容升级（老设备上文件已存在，put 不会覆盖）──
+# 18.4.8 起这个组件多做了「showAdvanced」修复：官方 2026.6 删掉了个人资料里的
+# 高级模式开关，而 Supervisor 面板的「日志提供方」下拉还在按它判断，所以下拉
+# 从所有新装 2026.12 上消失了。判据是文件里的 ADV_FLAG_VERSION 标记：
+# 没有就整份换成镜像里的新版（这是我们自己的组件，用户不会手改）。
+SEED_COMP="$SEED/custom_components/sup_app_patch/__init__.py"
+LIVE_COMP="$H/custom_components/sup_app_patch/__init__.py"
+if [ -f "$SEED_COMP" ] && [ -f "$LIVE_COMP" ]; then
+    if ! grep -q '^ADV_FLAG_VERSION' "$LIVE_COMP" 2>/dev/null; then
+        if cp "$SEED_COMP" "$LIVE_COMP" 2>/dev/null; then
+            chmod 644 "$LIVE_COMP" 2>/dev/null || true
+            n=$((n + 1))
+            log "sup_app_patch 升级：补上 showAdvanced（日志提供方下拉）"
+        else
+            log "警告: sup_app_patch 升级失败，日志提供方下拉仍会缺失"
+        fi
+    fi
+fi
+
 # configuration.yaml 里的面板段。
 # 从官方盘升级上来的设备，/config 已存在且只含 `default_config:`（Supervisor 生成的
 # 官方默认），不会走上面「铺整份」的分支 —— 只补 custom_component 是不够的，

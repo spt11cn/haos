@@ -1,7 +1,9 @@
-"""Restore the legacy Supervisor (Waxgourd-style) panel allowlist in Core.
+"""Restore the legacy Supervisor (Waxgourd-style) panel in Core.
 
-Why this exists
----------------
+Two独立的小补丁，都在每次 Core 启动时重新应用，卸载方式见文末。
+
+补丁 1 · Supervisor 面板白名单
+------------------------------
 Home Assistant Core 2026.11/2026.12 tightened `HassIOView` in
 `homeassistant/components/hassio/http.py`:
 
@@ -20,24 +22,47 @@ sidebar Supervisor panel keeps working. This integration re-applies the exact
 same patch as a custom component, so it survives Core updates (it is applied
 again on every boot) and can be removed by deleting this folder.
 
-Patched values
---------------
   PATHS_NO_AUTH : addons logo/icon  +  app(?:/.*)?
   PATHS_ADMIN   : .*   (an HA admin can already do all of this via the
                         supervisor WebSocket API, so this adds no new power)
 
-Remove: delete /config/custom_components/sup_app_patch and the `sup_app_patch:`
-line in configuration.yaml, then restart Core.
+补丁 2 · showAdvanced（「日志提供方」下拉）
+------------------------------------------
+Supervisor 面板的日志卡片里有这一段（chunk 1583，官方构建）：
+
+    this.hass.userData?.showAdvanced
+      ? html`<ha-select .label="日志提供方">Supervisor/Core/Host/DNS/…</ha-select>`
+      : ""
+
+也就是说「日志提供方」下拉只在 userData.showAdvanced === true 时渲染。
+但 Core 2026.6–2026.8 已经把「高级模式」开关从个人资料页删掉了（管理员角色
+取代它），前端再也没有任何地方把这个标记设为 true —— 于是新装的 2026.12 上
+下拉永久消失，而升级上来的老账号因为旧标记还留在 user_data 里，依然能看到。
+冬瓜（131）就是这种情况。
+
+hass.userData 的内容就是 `frontend/set_user_data` 里 key 为 "core" 的那份，
+落在 `.storage/frontend.user_data_<user_id>`。这里直接用 Core 自己的
+`frontend.storage.async_user_store()` 把这标记补成 true（幂等：已经是 true
+就不写），走官方 Store API，格式/并发都由 Core 自己保证。
+
+关闭补丁 2：`touch /mnt/data/sup_app_patch.no_advanced`
+关闭全部：删 /config/custom_components/sup_app_patch 和 configuration.yaml 里的
+`sup_app_patch:` 一行，重启 Core。
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import re
 
 from homeassistant.components.hassio import http as hassio_http
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.typing import ConfigType
+
+ADV_FLAG_VERSION = 1  # 种子里判断"要不要覆盖旧版 __init__.py"的标记，别删
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,35 +83,126 @@ NO_AUTH_PATTERN = re.compile(
 # do over the `supervisor/api` WebSocket is allowed here as well.
 ADMIN_PATTERN = re.compile(r".*")
 
+# 补丁 2 的开关与等待上限（Core 还没 STARTED 时等它，最多 30 秒）
+ADV_SKIP_FILE = "/mnt/data/sup_app_patch.no_advanced"
+ADV_START_TIMEOUT = 30
+
+
+def _patch_hassio_allowlist() -> None:
+    """Patch the HassIOView allowlists for this process."""
+    missing = [
+        name
+        for name in ("PATHS_NO_AUTH", "PATHS_ADMIN")
+        if not hasattr(hassio_http, name)
+    ]
+    if missing:
+        _LOGGER.warning(
+            "hassio.http 已没有 %s，跳过补丁（Core 结构变了，面板可能打不开）",
+            "/".join(missing),
+        )
+        return
+
+    current = getattr(hassio_http.PATHS_NO_AUTH, "pattern", "")
+    if "app" in current:
+        _LOGGER.info("Supervisor panel allowlist already patched")
+        return
+
+    hassio_http.PATHS_NO_AUTH = NO_AUTH_PATTERN
+    hassio_http.PATHS_ADMIN = ADMIN_PATTERN
+    _LOGGER.warning(
+        "Supervisor legacy panel allowlist restored: app/ is now readable "
+        "without credentials and admins can use the full Supervisor REST API"
+    )
+
+
+async def _async_user_ids(hass: HomeAssistant) -> list[str]:
+    """所有账号 id：优先问 Core，拿不到就退回 .storage 里已有的文件名。"""
+    ids: set[str] = set()
+    try:
+        for user in await hass.auth.async_get_users():
+            ids.add(user.id)
+    except Exception:  # noqa: BLE001 — 退回文件枚举即可
+        _LOGGER.debug("读用户列表失败，退回 storage 文件名", exc_info=True)
+    try:
+        prefix = "frontend.user_data_"
+        for name in os.listdir(hass.config.path(".storage")):
+            if name.startswith(prefix):
+                ids.add(name[len(prefix) :])
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("列 .storage 失败", exc_info=True)
+    return sorted(ids)
+
+
+async def _async_enable_advanced_mode(hass: HomeAssistant) -> None:
+    """把每个账号 userData 里的 showAdvanced 补成 true（已经是 true 就不动）。"""
+    if os.path.exists(ADV_SKIP_FILE):
+        _LOGGER.info("showAdvanced 修复已关闭（%s 存在）", ADV_SKIP_FILE)
+        return
+
+    try:
+        from homeassistant.components.frontend.storage import async_user_store
+    except Exception:  # noqa: BLE001
+        _LOGGER.warning(
+            "frontend.storage 不可用，跳过 showAdvanced 修复（「日志提供方」下拉不会出现）"
+        )
+        return
+
+    user_ids = await _async_user_ids(hass)
+    if not user_ids:
+        _LOGGER.warning("没找到任何用户，跳过 showAdvanced 修复")
+        return
+
+    changed = 0
+    for user_id in user_ids:
+        try:
+            store = await async_user_store(hass, user_id)
+            core = dict(store.data.get("core") or {})
+            if core.get("showAdvanced") is True:
+                continue
+            core["showAdvanced"] = True
+            await store.async_set_item("core", core)
+            changed += 1
+        except Exception:  # noqa: BLE001 — 一个账号失败不影响其他账号
+            _LOGGER.exception("修复账号 %s 的 showAdvanced 失败", user_id)
+
+    if changed:
+        _LOGGER.warning(
+            "已为 %d 个账号开启 userData.showAdvanced —— Supervisor 面板"
+            "「日志提供方」下拉依赖它（官方 2026.6 删掉了前端开关）",
+            changed,
+        )
+
+
+def _schedule_advanced_fix(hass: HomeAssistant) -> None:
+    """等 Core 起来之后再做，避免和各集成抢 frontend storage。"""
+
+    async def _run() -> None:
+        if not hass.is_running:
+            started = hass.loop.create_future()
+            unsub = hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STARTED, lambda _event: started.set_result(None)
+            )
+            try:
+                await asyncio.wait_for(started, ADV_START_TIMEOUT)
+            except asyncio.TimeoutError:
+                _LOGGER.warning("等 Core 启动超时，仍尝试修复 showAdvanced")
+            finally:
+                unsub()
+        await _async_enable_advanced_mode(hass)
+
+    hass.async_create_task(_run())
+
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Patch the HassIOView allowlists for this process."""
-    # 这是「锦上添花」的补丁：任何时候都不能因为这里出错而拖垮 Core 启动
-    # （配置错在 custom_component 里会让整个 HA 起不来，代价太大）。
+    """Apply both patches. 任何失败都不能拖垮 Core 启动。"""
     try:
-        missing = [
-            name
-            for name in ("PATHS_NO_AUTH", "PATHS_ADMIN")
-            if not hasattr(hassio_http, name)
-        ]
-        if missing:
-            _LOGGER.warning(
-                "hassio.http 已没有 %s，跳过补丁（Core 结构变了，面板可能打不开）",
-                "/".join(missing),
-            )
-            return True
-
-        current = getattr(hassio_http.PATHS_NO_AUTH, "pattern", "")
-        if "app" in current:
-            _LOGGER.info("Supervisor panel allowlist already patched")
-            return True
-
-        hassio_http.PATHS_NO_AUTH = NO_AUTH_PATTERN
-        hassio_http.PATHS_ADMIN = ADMIN_PATTERN
-        _LOGGER.warning(
-            "Supervisor legacy panel allowlist restored: app/ is now readable "
-            "without credentials and admins can use the full Supervisor REST API"
-        )
+        _patch_hassio_allowlist()
     except Exception:  # noqa: BLE001 — 绝不能把异常冒泡到 Core 的 setup
-        _LOGGER.exception("补丁未生效，Core 继续启动")
+        _LOGGER.exception("面板白名单补丁未生效，Core 继续启动")
+
+    try:
+        _schedule_advanced_fix(hass)
+    except Exception:  # noqa: BLE001
+        _LOGGER.exception("showAdvanced 修复未能排程，Core 继续启动")
+
     return True
