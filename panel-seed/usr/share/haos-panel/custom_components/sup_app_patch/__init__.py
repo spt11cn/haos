@@ -61,7 +61,14 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.typing import ConfigType
 
-ADV_FLAG_VERSION = 3  # 种子里判断"要不要覆盖旧版 __init__.py"的标记，别删（改代码就 +1）
+# EVENT_USER_ADDED / EVENT_USER_UPDATED 定义在 homeassistant.auth（__init__.py），
+# 不是 homeassistant.const。用 try 兜底：拿不到就退回字符串字面量（事件名稳定不变）。
+try:
+    from homeassistant.auth import EVENT_USER_ADDED as _EVT_USER_ADDED
+except Exception:  # noqa: BLE001
+    _EVT_USER_ADDED = "user_added"
+
+ADV_FLAG_VERSION = 4  # 种子里判断"要不要覆盖旧版 __init__.py"的标记，别删（改代码就 +1）
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -186,6 +193,13 @@ def _schedule_advanced_fix(hass: HomeAssistant) -> None:
     竞态处理：注册监听之后再看一次 hass.is_running —— 如果 STARTED 已经
     播放完（或刚好在我们注册前播放），监听不会再触发，此时直接执行。
 
+    补丁 2 的一个坑（2026-12-13 实测）：
+    STARTED 那次遍历的是「当时已存在」的账号。但全新镜像首启后，owner 是
+    用户手动登录时才创建的，晚于 STARTED —— 于是 owner 的 showAdvanced 没被
+    补上，「日志提供方」下拉对 owner 依然不显示（system 账号却有）。
+    所以除了 STARTED 跑一次，还要常驻监听 user_added：新账号一出现就补。
+    幂等保证：_async_enable_advanced_mode 对已 true 的账号不写。
+
     注意：单次监听器被触发后由 Core 自行注销，所以这里绝不能再调 unsub()
     ——那会打出 "Unable to remove unknown job listener"。重复触发由 done
     标记挡住（两条路径都可能在，第二次直接返回）。
@@ -206,7 +220,16 @@ def _schedule_advanced_fix(hass: HomeAssistant) -> None:
         # 协程对象只被创建、真正的执行一定回到 loop 里。
         hass.loop.call_soon_threadsafe(hass.async_create_task, _run())
 
+    # 常驻监听：新账号创建（首次登录）也补 showAdvanced。这样 owner 晚于
+    # STARTED 登录也不会漏。只针对新增的单个用户，代价极小。
+    async def _on_user_added(event: object) -> None:
+        user_id = (event.data or {}).get("user_id")
+        if not user_id:
+            return
+        await _async_enable_advanced_mode(hass)
+
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
+    hass.bus.async_listen(_EVT_USER_ADDED, _on_user_added)
     if hass.is_running:  # 本函数总在 async_setup 里调用，直接建任务即可
         hass.async_create_task(_run())
 
