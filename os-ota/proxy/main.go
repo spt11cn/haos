@@ -8,11 +8,13 @@
 //   - 所有普通请求（含 WebSocket 终端）原样反代到 wacd
 //   - POST /v1/os/upgrade/set  → 触发 /usr/libexec/wg-ota（拉 spt11cn/haos 的 Release）
 //   - *    /v1/os/upgrade/downfile → 直接返回我们 Release 的下载地址（面板「手动升级」会显示它）
+//   - POST /v1/permission/set-all  → 空 body / {} / null 一律 400（否则 42 条权限被清零）
 //
 // 编译：CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w"
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"io"
@@ -107,6 +109,44 @@ func writeOK(w http.ResponseWriter, data any) {
 	})
 }
 
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]any{"status": code, "message": msg, "data": map[string]any{}})
+}
+
+// guardSetAll 拦住 /v1/permission/set-all 的空请求体。
+//
+// wacd 的这个接口不校验缺失字段：body 为 `{}` / 空 / null 时，它把 42 条菜单权限
+// 的 display_permission、execute_permission 全部写成 0，还返回 200 ok。
+// 前端随后按权限过滤路由 → 路由表为空 → 登录成功后全站落 #/404。
+// 恢复要用 POST /v1/permission/reset，所以这里直接把危险请求拒掉。
+//
+// 返回 false 表示已写响应、不要再反代。
+func guardSetAll(w http.ResponseWriter, r *http.Request) bool {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "读取请求体失败")
+		return false
+	}
+	trimmed := strings.TrimSpace(string(body))
+	empty := trimmed == "" || trimmed == "null"
+	if !empty {
+		var m map[string]any
+		if json.Unmarshal(body, &m) == nil && len(m) == 0 {
+			empty = true
+		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if !empty {
+		return true
+	}
+	say("拒绝 set-all 空请求体（会把 42 条权限清零）from=%s body=%q", r.RemoteAddr, trimmed)
+	writeErr(w, http.StatusBadRequest,
+		"refused: empty body resets all permissions to 0; use POST /v1/permission/reset")
+	return false
+}
+
 func main() {
 	flag.Parse()
 	if f, err := os.OpenFile(*logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
@@ -149,6 +189,14 @@ func main() {
 		url := downloadURL(ver)
 		say("下载地址请求 ver=%q -> %q", ver, url)
 		writeOK(w, map[string]string{"downUrl": url})
+	})
+
+	// 权限接口护栏：空 body 会把 42 条菜单权限全部清零（wacd 不校验）
+	mux.HandleFunc("/v1/permission/set-all", func(w http.ResponseWriter, r *http.Request) {
+		if !guardSetAll(w, r) {
+			return
+		}
+		rp.ServeHTTP(w, r)
 	})
 
 	mux.Handle("/", rp)
